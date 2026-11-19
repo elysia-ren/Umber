@@ -485,14 +485,37 @@ impl SettingsBackend for RealBackend {
     }
 
     /// 读上次保存的配置。密钥只回"有没有"，不回值（§32）。
+    ///
+    /// 多模型：最新一条部署决定（厂商, 端点, 协议），该组的全部模型
+    /// 就是勾选清单。`model_id` 取组内按 (时间, ID) 排序的最后一项——
+    /// 同一批保存的部署时间戳相同，所以实际落到 ID 最大者；
+    /// 它只是展示选中项（知识面板 / 上下文覆盖的挂点），不勾选任何东西。
     fn load_settings(&self) -> Option<SavedSettings> {
         let guard = self.store.lock().ok()?;
         let bundle = guard.as_ref()?;
         let deployments = bundle.db.deployments().ok()?;
-        let deployment = deployments.iter().max_by_key(|d| d.created_at_unix)?;
+        let newest = deployments
+            .iter()
+            .max_by_key(|d| (d.created_at_unix, d.model_id.clone()))?;
+        let mut group: Vec<&StoredDeployment> = deployments
+            .iter()
+            .filter(|d| {
+                d.provider == newest.provider
+                    && d.endpoint == newest.endpoint
+                    && d.protocol == newest.protocol
+            })
+            .collect();
+        group.sort_by_key(|d| (d.created_at_unix, d.model_id.clone()));
+        let mut models: Vec<String> = Vec::new();
+        for deployment in group {
+            if !models.contains(&deployment.model_id) {
+                models.push(deployment.model_id.clone());
+            }
+        }
+        let model_id = models.last().cloned();
         let context_window = bundle
             .db
-            .override_for(&deployment.model_id, "context_window")
+            .override_for(&newest.model_id, "context_window")
             .ok()
             .flatten()
             .and_then(|o| o.value.parse::<u64>().ok());
@@ -501,10 +524,11 @@ impl SettingsBackend for RealBackend {
             .exists(&bundle.credential_ref)
             .unwrap_or(false);
         Some(SavedSettings {
-            provider: deployment.provider.clone(),
-            protocol: deployment.protocol.clone(),
-            endpoint: deployment.endpoint.clone(),
-            model_id: Some(deployment.model_id.clone()),
+            provider: newest.provider.clone(),
+            protocol: newest.protocol.clone(),
+            endpoint: newest.endpoint.clone(),
+            models,
+            model_id,
             context_window,
             has_api_key,
         })
@@ -530,11 +554,28 @@ impl SettingsBackend for RealBackend {
         let provider = draft.values.get("provider").cloned().unwrap_or_default();
         let protocol = draft.values.get("protocol").cloned().unwrap_or_default();
         let endpoint = draft.values.get("endpoint").cloned().unwrap_or_default();
-        let model_id = draft.values.get("model").cloned().unwrap_or_default();
-        if endpoint.trim().is_empty() || model_id.trim().is_empty() {
+        // 勾选启用的模型清单（逗号分隔；缺 `models` 的老宿主回退单 `model`）。
+        // 去重必须彻底而不是只去相邻：清单不归我们保证有序、无重复。
+        let mut models: Vec<String> = Vec::new();
+        if let Some(list) = draft.values.get("models") {
+            for id in list.split(',') {
+                let id = id.trim();
+                if !id.is_empty() && !models.iter().any(|m| m == id) {
+                    models.push(id.to_string());
+                }
+            }
+        }
+        if models.is_empty() {
+            if let Some(id) = draft.values.get("model").map(|s| s.trim()) {
+                if !id.is_empty() {
+                    models.push(id.to_string());
+                }
+            }
+        }
+        if endpoint.trim().is_empty() || models.is_empty() {
             return Err(BackendError::new(
                 "validation.endpoint.required",
-                "endpoint and model are required before saving",
+                "endpoint and at least one model are required before saving",
             ));
         }
 
@@ -542,22 +583,52 @@ impl SettingsBackend for RealBackend {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        bundle
-            .db
-            .upsert_deployment(&StoredDeployment {
-                id: format!("{provider}/{model_id}").into(),
-                provider: provider.clone(),
-                endpoint: endpoint.clone(),
-                protocol: protocol.clone(),
-                model_id: model_id.clone(),
-                // 存引用，不存密钥本身
-                credential_ref: Some(bundle.credential_ref.0.clone()),
-                created_at_unix: now,
-            })
-            .map_err(|e| BackendError::new("settings.save_failed", e.to_string()))?;
+        // 每个勾选的模型一条部署（共享同一端点/协议/凭据引用）。
+        // 部署 id 带 model_id，重复保存同一模型 = 原地更新。
+        for model_id in &models {
+            bundle
+                .db
+                .upsert_deployment(&StoredDeployment {
+                    id: format!("{provider}/{model_id}").into(),
+                    provider: provider.clone(),
+                    endpoint: endpoint.clone(),
+                    protocol: protocol.clone(),
+                    model_id: model_id.clone(),
+                    // 存引用，不存密钥本身
+                    credential_ref: Some(bundle.credential_ref.0.clone()),
+                    created_at_unix: now,
+                })
+                .map_err(|e| BackendError::new("settings.save_failed", e.to_string()))?;
+        }
 
-        // 上下文覆盖走 User Override（用户覆盖不删原始知识，§X.22）
-        if let Some(context) = draft.values.get("context_window") {
+        // 用户取消勾选的模型要从清单里删掉——否则下次读回时会复活。
+        // 只清理同一（厂商, 端点, 协议）组：别的端点/协议的部署不属于这份配置。
+        let stale: Vec<String> = bundle
+            .db
+            .deployments()
+            .map_err(|e| BackendError::new("settings.save_failed", e.to_string()))?
+            .into_iter()
+            .filter(|d| {
+                d.provider == provider
+                    && d.endpoint == endpoint
+                    && d.protocol == protocol
+                    && !models.contains(&d.model_id)
+            })
+            .map(|d| d.id.0)
+            .collect();
+        for id in stale {
+            bundle
+                .db
+                .remove_deployment(&id)
+                .map_err(|e| BackendError::new("settings.save_failed", e.to_string()))?;
+        }
+
+        // 上下文覆盖走 User Override（用户覆盖不删原始知识，§X.22）。
+        // 覆盖值挂在展示选中的模型上（draft 的 `model`），不是整份清单。
+        if let (Some(context), Some(model_id)) = (
+            draft.values.get("context_window"),
+            draft.values.get("model"),
+        ) {
             if !context.trim().is_empty() && context.trim() != "0" {
                 bundle
                     .db
@@ -801,7 +872,13 @@ fn selftest() -> i32 {
     draft
         .values
         .insert("endpoint".into(), "https://selftest.example/v1".into());
-    draft.values.insert("model".into(), "selftest-model".into());
+    // 多模型：勾选两个，`model` 指向展示选中的那个（挂上下文覆盖）
+    draft
+        .values
+        .insert("models".into(), "selftest-model,selftest-model-2".into());
+    draft
+        .values
+        .insert("model".into(), "selftest-model-2".into());
     draft
         .values
         .insert("context_window".into(), "123456".into());
@@ -821,16 +898,18 @@ fn selftest() -> i32 {
     match backend.load_settings() {
         Some(saved) => {
             println!(
-                "[selftest] 读回: provider={} protocol={} endpoint={} model={:?} ctx={:?} has_key={}",
+                "[selftest] 读回: provider={} protocol={} endpoint={} models={:?} model={:?} ctx={:?} has_key={}",
                 saved.provider,
                 saved.protocol,
                 saved.endpoint,
+                saved.models,
                 saved.model_id,
                 saved.context_window,
                 saved.has_api_key
             );
             if saved.endpoint != "https://selftest.example/v1"
-                || saved.model_id.as_deref() != Some("selftest-model")
+                || saved.models != ["selftest-model".to_string(), "selftest-model-2".to_string()]
+                || saved.model_id.as_deref() != Some("selftest-model-2")
                 || saved.context_window != Some(123_456)
                 || !saved.has_api_key
             {

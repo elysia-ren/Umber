@@ -60,6 +60,11 @@ pub struct SavedSettings {
     pub provider: String,
     pub protocol: String,
     pub endpoint: String,
+    /// 勾选启用的全部模型（`model_id` 也在其中）。
+    /// 旧版配置文件没有这个字段：`default` 使其照常读入，
+    /// 恢复逻辑会回退到 `model_id`。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,6 +261,7 @@ mod tests {
             provider: "deepseek".into(),
             protocol: "openai_chat".into(),
             endpoint: "https://api.deepseek.com/v1".into(),
+            models: vec!["deepseek-chat".into()],
             model_id: Some("deepseek-chat".into()),
             context_window: Some(128_000),
             has_api_key: true,
@@ -263,5 +269,11 @@ mod tests {
         let json = serde_json::to_string(&saved).unwrap();
         assert!(!json.contains("sk-"), "已保存配置里不该出现密钥形态");
         assert!(json.contains("has_api_key"));
+        // 旧版配置文件（只有 model_id）必须仍能读入
+        let legacy: SavedSettings =
+            serde_json::from_str(r#"{"provider":"deepseek","protocol":"openai_chat","endpoint":"https://api.deepseek.com","model_id":"deepseek-chat"}"#)
+                .expect("legacy settings must still deserialize");
+        assert!(legacy.models.is_empty());
+        assert_eq!(legacy.model_id.as_deref(), Some("deepseek-chat"));
     }
 }

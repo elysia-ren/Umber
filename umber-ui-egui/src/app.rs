@@ -7,8 +7,8 @@
 //! │ 官方          │ Base URL [https://…]               │
 //! │  OpenAI      │ 请求将发送到 https://…/chat/completions │
 //! │  DeepSeek ●  │ 模型列表                            │
-//! │ 国内          │  [GLM-5.3  1M  工具 视觉]  🗑       │
-//! │  智谱 GLM    │  [+ 添加模型]  [刷新模型列表]        │
+//! │ 国内         │  [✓] GLM-5.3  1M  工具 视觉  🗑  │
+//! │ …            │  [ ] GLM-5.3-Flash         🗑  │
 //! │ …            │ 上下文窗口 [1024000]                │
 //! │              │ 自动探测 256,000 · 目录 64,000 · 生效 1,024,000 │
 //! └──────────────┴────────────────────────────────────┘
@@ -125,13 +125,15 @@ impl SettingsApp {
         }
         // 恢复后按恢复出来的厂商取推荐
         self.refresh_recommendations();
-        // 已保存的模型要保证在列表里（否则选中项指向一个不存在的行）
-        if let Some(model_id) = self.state.selected_model().map(str::to_string) {
+        // 已勾选启用的模型要保证在列表里（否则勾选指向不存在的行）。
+        // 来源标 Manual：后续目录推荐刷新只替换 Catalog 条目，不丢勾选。
+        let enabled: Vec<String> = self.state.enabled_models().to_vec();
+        for model_id in enabled {
             let profile = self.backend.model_info(&model_id);
             self.state.add_model(ModelEntry::with_source(
                 model_id,
                 profile,
-                ModelSource::Catalog,
+                ModelSource::Manual,
             ));
         }
     }
@@ -569,6 +571,11 @@ impl SettingsApp {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.text("providers.models")).strong());
+            ui.label(
+                RichText::new(self.text("providers.models.hint"))
+                    .small()
+                    .color(colors.weak),
+            );
             if self.state.discovered_count() > 0 {
                 ui.label(
                     RichText::new(format!(
@@ -624,7 +631,10 @@ impl SettingsApp {
             if (enter || ui.button(add_label).clicked()) && !self.manual_model.trim().is_empty() {
                 let id = self.manual_model.trim().to_string();
                 let profile = self.lookup_profile(&id);
-                self.state.add_model(ModelEntry::new(id, profile));
+                self.state.add_model(ModelEntry::new(id.clone(), profile));
+                // 手填是明确的启用意图：自动勾选并选中
+                self.state.set_model_enabled(&id, true);
+                self.state.select_model(id);
                 self.manual_model.clear();
             }
         });
@@ -656,9 +666,15 @@ impl SettingsApp {
             let mut pending_pick = false;
             let mut pending_remove = false;
             ui.horizontal(|ui| {
+                // 勾选 = 启用（进保存清单，可多选）；点击行 = 查看模型知识。
+                // 刻意不用"默认全选"：中转站可能列出几百个模型，全启用没法用。
+                let mut enabled = self.state.is_model_enabled(&entry.model_id);
+                if ui.checkbox(&mut enabled, "").changed() {
+                    self.state.set_model_enabled(&entry.model_id, enabled);
+                }
                 let width = ui.available_width();
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+                    ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
                 if response.clicked() {
                     pending_pick = true;
                 }

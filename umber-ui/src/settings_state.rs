@@ -178,7 +178,14 @@ pub struct SettingsState {
     /// 用户手工改过地址后，Preset 不再覆盖（§34）。
     endpoint_touched: bool,
     models: Vec<ModelEntry>,
+    /// 展示用的选中项（驱动右侧"模型知识"面板，与启用无关）。
     selected_model: Option<String>,
+    /// **勾选启用**的模型（保存时每个勾选项落一条部署）。
+    ///
+    /// 与 `selected_model` 分开：勾选决定"哪些模型能用"，选中只决定
+    /// "此刻在看哪个模型的知识"。之所以是显式勾选而不是默认全选，
+    /// 是因为中转站可能列出几百个模型，全部启用毫无意义。
+    enabled_models: Vec<String>,
     /// 用户对上下文窗口的覆盖（空串 = 不覆盖）。
     context_override_input: String,
     /// 自动探测值（由 Probe 写入；未探测为 None）。
@@ -208,6 +215,7 @@ impl SettingsState {
             endpoint_touched: false,
             models: Vec::new(),
             selected_model: None,
+            enabled_models: Vec::new(),
             context_override_input: String::new(),
             probed_context: None,
             discovered_count: 0,
@@ -277,6 +285,7 @@ impl SettingsState {
         self.endpoint_touched = false;
         self.models.clear();
         self.selected_model = None;
+        self.enabled_models.clear();
         self.context_override_input.clear();
         self.probed_context = None;
         self.discovered_count = 0;
@@ -309,8 +318,20 @@ impl SettingsState {
         if let Some(context) = saved.context_window {
             self.context_override_input = context.to_string();
         }
+        // 勾选启用的模型：新版配置带整个列表；旧版只有一个 model_id
+        // （能恢复多少恢复多少，旧配置文件必须能被新版本读）。
+        for model_id in &saved.models {
+            self.set_model_enabled(model_id, true);
+        }
+        if saved.models.is_empty() {
+            if let Some(model_id) = &saved.model_id {
+                self.set_model_enabled(model_id, true);
+            }
+        }
         if let Some(model_id) = &saved.model_id {
             self.selected_model = Some(model_id.clone());
+        } else if let Some(first) = self.enabled_models.first() {
+            self.selected_model = Some(first.clone());
         }
         self.has_saved_key = saved.has_api_key;
         // 恢复出来的配置视为"未改动的现状"：地址是默认就标默认，
@@ -404,6 +425,7 @@ impl SettingsState {
         self.endpoint_touched = false;
         self.models.clear();
         self.selected_model = None;
+        self.enabled_models.clear();
         self.discovered_count = 0;
     }
 
@@ -464,6 +486,42 @@ impl SettingsState {
         self.context_override_input.clear();
     }
 
+    // ---------- 勾选启用（保存的是这份清单，不是"选中的那一个"） ----------
+
+    /// 当前勾选启用的模型（按勾选顺序）。
+    pub fn enabled_models(&self) -> &[String] {
+        &self.enabled_models
+    }
+
+    pub fn is_model_enabled(&self, model_id: &str) -> bool {
+        self.enabled_models.iter().any(|m| m == model_id)
+    }
+
+    /// 勾选 / 取消勾选一个模型。
+    ///
+    /// 勾选一个列表里没有的 ID 会顺手补一行（否则勾了却看不见）；
+    /// 首个勾选项自动成为展示选中项，右侧知识面板不至于空白。
+    pub fn set_model_enabled(&mut self, model_id: &str, enabled: bool) {
+        let model_id = model_id.trim();
+        if model_id.is_empty() {
+            return;
+        }
+        if enabled {
+            if !self.models.iter().any(|m| m.model_id == model_id) {
+                self.models
+                    .push(ModelEntry::new(model_id.to_string(), None));
+            }
+            if !self.enabled_models.iter().any(|m| m == model_id) {
+                self.enabled_models.push(model_id.to_string());
+            }
+            if self.selected_model.is_none() {
+                self.selected_model = Some(model_id.to_string());
+            }
+        } else {
+            self.enabled_models.retain(|m| m != model_id);
+        }
+    }
+
     pub fn add_model(&mut self, entry: ModelEntry) {
         if let Some(existing) = self
             .models
@@ -506,6 +564,7 @@ impl SettingsState {
 
     pub fn remove_model(&mut self, model_id: &str) {
         self.models.retain(|m| m.model_id != model_id);
+        self.enabled_models.retain(|m| m != model_id);
         if self.selected_model.as_deref() == Some(model_id) {
             self.selected_model = None;
             self.probed_context = None;
@@ -609,7 +668,7 @@ impl SettingsState {
             // 允许为空（用户可能先存配置后填 Key），因此只是提示而非阻断
             issues.push("validation.key.empty_hint");
         }
-        if self.selected_model.is_none() {
+        if self.enabled_models.is_empty() {
             issues.push("validation.model.required");
         }
         issues
@@ -628,6 +687,11 @@ impl SettingsState {
     }
 
     /// 导出为 Core 的 `SettingsDraft`（凭据不入配置，§32）。
+    ///
+    /// `models` 是勾选启用的完整清单（逗号分隔；模型 ID 不含逗号），
+    /// `model` 是展示选中项——宿主拿它做 URL 预览 / 上下文覆盖，二者
+    /// 各司其职。老宿主只认 `model`，因此它始终存在（取选中项，
+    /// 没有选中项时取第一个勾选项）。
     pub fn to_draft(&self) -> SettingsDraft {
         let mut draft = SettingsDraft::default();
         draft
@@ -639,8 +703,17 @@ impl SettingsState {
         draft
             .values
             .insert("endpoint".into(), self.endpoint.clone());
-        if let Some(model) = &self.selected_model {
-            draft.values.insert("model".into(), model.clone());
+        if !self.enabled_models.is_empty() {
+            draft
+                .values
+                .insert("models".into(), self.enabled_models.join(","));
+        }
+        let model = self
+            .selected_model
+            .clone()
+            .or_else(|| self.enabled_models.first().cloned());
+        if let Some(model) = model {
+            draft.values.insert("model".into(), model);
         }
         if let Some(context) = self.context_override() {
             draft
@@ -885,7 +958,7 @@ mod tests {
         let mut state = SettingsState::new();
         state.select_provider("ollama");
         assert!(state.keyless());
-        state.select_model("qwen3:8b");
+        state.set_model_enabled("qwen3:8b", true);
         // 免密服务不需要 Key 即可就绪
         assert!(state.is_ready(), "本地部署不该因缺 Key 被拦");
     }
@@ -894,9 +967,85 @@ mod tests {
     fn cloud_provider_reports_missing_key_as_hint_not_blocker() {
         let mut state = SettingsState::new();
         state.select_provider("deepseek");
-        state.select_model("deepseek-chat");
+        state.set_model_enabled("deepseek-chat", true);
         assert!(state.validate().contains(&"validation.key.empty_hint"));
         assert!(state.is_ready(), "先存配置后填 Key 应被允许");
+    }
+
+    /// 核心行为：勾选 = 启用（进保存清单），选中 = 看知识。两者独立，
+    /// 保存的是勾选清单而不是"选中的那一个"。
+    #[test]
+    fn enabled_models_are_saved_not_just_the_selection() {
+        let mut state = SettingsState::new();
+        state.select_provider("deepseek");
+        state.apply_recommendations(vec![
+            ModelEntry::with_source("deepseek-v4-flash", None, ModelSource::Catalog),
+            ModelEntry::with_source("deepseek-v4-pro", None, ModelSource::Catalog),
+            ModelEntry::with_source("deepseek-v4.1-flash", None, ModelSource::Catalog),
+        ]);
+        // 用户勾选两个（比如 Flash 和 V4 Pro），不是全部
+        state.set_model_enabled("deepseek-v4-flash", true);
+        state.set_model_enabled("deepseek-v4-pro", true);
+        assert_eq!(
+            state.enabled_models(),
+            ["deepseek-v4-flash", "deepseek-v4-pro"]
+        );
+
+        // 点击第三行只是查看知识，不改变勾选清单
+        state.select_model("deepseek-v4.1-flash");
+        let draft = state.to_draft();
+        assert_eq!(
+            draft.values.get("models").map(String::as_str),
+            Some("deepseek-v4-flash,deepseek-v4-pro")
+        );
+        // `model` 仍是展示选中项（URL 预览 / 上下文覆盖用）
+        assert_eq!(
+            draft.values.get("model").map(String::as_str),
+            Some("deepseek-v4.1-flash")
+        );
+
+        // 取消勾选一个，清单立刻变短
+        state.set_model_enabled("deepseek-v4-flash", false);
+        assert_eq!(state.enabled_models(), ["deepseek-v4-pro"]);
+    }
+
+    /// 一个都没勾选 = 配置不完整，不许保存（有几百个模型的中转站
+    /// 不能默认全选，用户必须显式挑）。
+    #[test]
+    fn saving_is_blocked_until_at_least_one_model_is_enabled() {
+        let mut state = SettingsState::new();
+        state.select_provider("deepseek");
+        state.apply_recommendations(vec![ModelEntry::with_source(
+            "deepseek-v4-pro",
+            None,
+            ModelSource::Catalog,
+        )]);
+        // 推荐列表里有模型、有选中项，但一个都没勾选 → 阻断
+        assert!(state.selected_model().is_some());
+        assert!(state
+            .blocking_issues()
+            .contains(&"validation.model.required"));
+        assert!(!state.is_ready());
+
+        state.set_model_enabled("deepseek-v4-pro", true);
+        assert!(state.is_ready());
+    }
+
+    /// 勾选一个列表里没有的 ID（恢复旧配置 / 宿主直填）：要补出行，
+    /// 否则用户勾了却看不见。
+    #[test]
+    fn enabling_an_unknown_id_adds_a_row() {
+        let mut state = SettingsState::new();
+        state.select_provider("deepseek");
+        state.set_model_enabled("hand-typed-model", true);
+        assert!(state
+            .models()
+            .iter()
+            .any(|m| m.model_id == "hand-typed-model"));
+        assert_eq!(state.selected_model(), Some("hand-typed-model"));
+        // 再勾一次不产生重复
+        state.set_model_enabled("hand-typed-model", true);
+        assert_eq!(state.enabled_models().len(), 1);
     }
 
     #[test]
@@ -1000,11 +1149,13 @@ mod tests {
             None,
             ModelSource::Catalog,
         )]);
+        state.set_model_enabled("gpt-4o-mini", true);
         assert!(!state.models().is_empty());
         state.select_provider("anthropic");
         // 换厂商后上家的模型必须清空（协议/端点/凭据都变了）
         assert!(state.models().is_empty(), "换厂商应清空模型列表");
         assert_eq!(state.selected_model(), None);
+        assert!(state.enabled_models().is_empty(), "换厂商也应清空勾选清单");
     }
 
     #[test]
@@ -1026,12 +1177,16 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_model_clears_selection() {
+    fn removing_a_model_clears_selection_and_enabled_list() {
         let mut state = SettingsState::new();
         state.select_provider("deepseek");
-        state.select_model("deepseek-chat");
+        state.set_model_enabled("deepseek-chat", true);
+        state.set_model_enabled("deepseek-v4-pro", true);
         state.remove_model("deepseek-chat");
         assert_eq!(state.selected_model(), None);
+        // 被删的模型同时离开勾选清单；另一个勾选不受影响
+        assert_eq!(state.enabled_models(), ["deepseek-v4-pro"]);
+        state.remove_model("deepseek-v4-pro");
         assert!(state.validate().contains(&"validation.model.required"));
     }
 
@@ -1078,10 +1233,16 @@ mod tests {
         let mut state = SettingsState::new();
         state.select_provider("deepseek");
         state.set_api_key("sk-MUST-NOT-LEAK");
-        state.select_model("deepseek-chat");
-        let serialized = serde_json::to_string(&state.to_draft()).unwrap();
+        state.set_model_enabled("deepseek-chat", true);
+        let draft = state.to_draft();
+        let serialized = serde_json::to_string(&draft).unwrap();
         assert!(!serialized.contains("MUST-NOT-LEAK"));
-        assert!(!state.to_draft().values.contains_key("api_key"));
+        assert!(!draft.values.contains_key("api_key"));
+        // 勾选清单随 draft 走（宿主靠它落多条部署）
+        assert_eq!(
+            draft.values.get("models").map(String::as_str),
+            Some("deepseek-chat")
+        );
     }
 
     #[test]
@@ -1091,17 +1252,38 @@ mod tests {
             provider: "zhipu".into(),
             protocol: "openai_chat".into(),
             endpoint: "https://my-gateway.example/v1".into(),
+            models: vec!["glm-4.6".into(), "glm-5.3".into()],
             model_id: Some("glm-4.6".into()),
             context_window: Some(200_000),
             has_api_key: true,
         });
         assert_eq!(state.selected_provider_id(), "zhipu");
         assert_eq!(state.endpoint(), "https://my-gateway.example/v1");
+        // 清单里两个都勾着，展示选中项是保存时选中的那个
+        assert_eq!(state.enabled_models(), ["glm-4.6", "glm-5.3"]);
         assert_eq!(state.selected_model(), Some("glm-4.6"));
         assert_eq!(state.context_override_input(), "200000");
         assert!(state.has_saved_key());
         // 已保存密钥 → 不再要求用户重新填写
         assert!(!state.needs_key_input());
+    }
+
+    /// 旧版配置只有一个 model_id：恢复成单条勾选清单，不能丢。
+    #[test]
+    fn restore_of_legacy_settings_enables_the_single_saved_model() {
+        let mut state = SettingsState::new();
+        state.restore(&crate::backend::SavedSettings {
+            provider: "deepseek".into(),
+            protocol: "openai_chat".into(),
+            endpoint: "https://api.deepseek.com".into(),
+            models: Vec::new(),
+            model_id: Some("deepseek-chat".into()),
+            context_window: None,
+            has_api_key: false,
+        });
+        assert_eq!(state.enabled_models(), ["deepseek-chat"]);
+        assert_eq!(state.selected_model(), Some("deepseek-chat"));
+        assert!(state.is_ready());
     }
 
     #[test]
@@ -1113,6 +1295,7 @@ mod tests {
             provider: "provider-that-was-removed".into(),
             protocol: "protocol-that-never-existed".into(),
             endpoint: String::new(),
+            models: Vec::new(),
             model_id: None,
             context_window: None,
             has_api_key: false,

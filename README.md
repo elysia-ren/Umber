@@ -231,7 +231,10 @@ disk and the keychain exclusively through the host-supplied `SettingsBackend`,
 so replacing it never touches the contract. Its built-in catalogue covers 38
 vendors across the four protocols, and each vendor exposes its billing plans
 (pay-as-you-go vs. a subscription / coding plan) as endpoints of the same
-deployment - switching plans never creates a second vendor entry.
+deployment - switching plans never creates a second vendor entry. Models are
+enabled by ticking checkboxes, and several can be ticked at once (never "select
+all" - relays may list hundreds of models); each ticked model is saved as its
+own deployment.
 
 ## Build and test
 

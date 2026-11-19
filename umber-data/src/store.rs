@@ -280,6 +280,17 @@ impl LocalDb {
             .collect())
     }
 
+    /// 按 id 删除一条部署。设置界面把「勾选启用的模型清单」落成部署表，
+    /// 用户取消勾选的模型必须从清单里消失，而不是复活于下次读回。
+    pub fn remove_deployment(&self, id: &str) -> Result<bool, StoreError> {
+        let mut table = self.read_table::<StoredDeployment>(T_DEPLOYMENTS)?;
+        let removed = table.remove(id).is_some();
+        if removed {
+            self.write_table(T_DEPLOYMENTS, &table)?;
+        }
+        Ok(removed)
+    }
+
     /// 装载一个已注册的 Registry（Bundled Catalog + 本地 profile）。
     pub fn load_registry(&self) -> Result<ModelRegistry, StoreError> {
         let mut registry = ModelRegistry::new();

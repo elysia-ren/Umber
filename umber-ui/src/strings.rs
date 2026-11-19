@@ -123,7 +123,7 @@ pub const BUILTIN_STRINGS_ZH: &[(&str, &str)] = &[
     // 向导校验
     ("validation.endpoint.required", "请填写 API 地址"),
     ("validation.endpoint.scheme", "地址需以 http:// 或 https:// 开头"),
-    ("validation.model.required", "请选择一个模型"),
+    ("validation.model.required", "请至少勾选一个模型"),
     // 厂商说明
     ("preset.note.deepseek", "DeepSeek 官方，提供 OpenAI 兼容与 Anthropic 兼容两种端点"),
     ("preset.note.openai", "OpenAI 官方，支持 Chat Completions 与 Responses"),
@@ -182,6 +182,7 @@ pub const BUILTIN_STRINGS_ZH: &[(&str, &str)] = &[
     ("providers.keyless", "免密"),
     ("providers.request_to", "请求将发送到"),
     ("providers.models", "模型列表"),
+    ("providers.models.hint", "勾选要启用的模型（可多选），点击行查看详情"),
     ("providers.refresh_models", "刷新模型列表"),
     ("providers.refresh_failed", "获取模型失败："),
     ("providers.refresh_needs_key", "需先填写 API Key"),
@@ -316,7 +317,7 @@ pub const BUILTIN_STRINGS_EN: &[(&str, &str)] = &[
     ("reasoning.effort.unknown", "Unknown (service provides no level information)"),
     ("validation.endpoint.required", "Please enter an API URL"),
     ("validation.endpoint.scheme", "URL must start with http:// or https://"),
-    ("validation.model.required", "Please choose a model"),
+    ("validation.model.required", "Tick at least one model"),
     ("preset.note.deepseek", "Official DeepSeek; offers OpenAI-compatible and Anthropic-compatible endpoints"),
     ("preset.note.openai", "Official OpenAI; Chat Completions and Responses"),
     ("preset.note.anthropic", "Official Anthropic Claude models"),
@@ -373,6 +374,7 @@ pub const BUILTIN_STRINGS_EN: &[(&str, &str)] = &[
     ("providers.keyless", "No key needed"),
     ("providers.request_to", "Requests go to"),
     ("providers.models", "Models"),
+    ("providers.models.hint", "Tick the models to enable (multi-select); click a row for details"),
     ("providers.refresh_models", "Refresh models"),
     ("providers.refresh_failed", "Failed to fetch models: "),
     ("providers.refresh_needs_key", "API key required first"),

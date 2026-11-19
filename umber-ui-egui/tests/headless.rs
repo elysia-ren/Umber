@@ -110,6 +110,33 @@ fn renders_the_billing_plan_selector_headless() {
     }
 }
 
+/// 模型行勾选框的渲染路径：列表里有多行（一部分勾选、一部分没有）、
+/// 行内有知识徽标，多帧渲染不得 panic；渲染本身也不得改变勾选状态。
+#[test]
+fn renders_model_rows_with_checkboxes_headless() {
+    let ctx = egui::Context::default();
+    let mut app = SettingsApp::new(
+        SettingsPage::provider_settings(),
+        umber_ui::Strings::builtin("zh-CN").unwrap(),
+        Arc::new(support::RecordingBackend::new()),
+    );
+    app.install_system_fonts(&ctx);
+    app.state_mut().select_provider("deepseek");
+    app.state_mut().set_model_enabled("deepseek-v4-pro", true);
+    app.state_mut().set_model_enabled("deepseek-v4-flash", true);
+    // 一条手填的、目录里查不到知识的行（徽标分支也要走到）
+    app.state_mut().select_model("hand-typed-model");
+
+    for _ in 0..3 {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
+    }
+    assert_eq!(
+        app.state().enabled_models(),
+        ["deepseek-v4-pro", "deepseek-v4-flash"],
+        "纯渲染不该改变勾选清单"
+    );
+}
+
 #[test]
 fn drafts_are_seeded_with_schema_defaults() {
     // 从 schema 默认值播种：medium 档位 / 主动探测关闭（§17.2 §21.1）
