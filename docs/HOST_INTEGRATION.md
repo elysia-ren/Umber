@@ -3,6 +3,35 @@
 本文档面向把 Umber（Universal Embedded Model Runtime）集成进自己软件的开发者。
 契约定义以代码为准（Rust 类型是唯一真值），本文只讲"怎么用"。
 
+## 0. 集成边界（先读这个）
+
+**接入单位是整个 Runtime。** 公共契约只有四处，其余全是内部实现：
+
+| 公共契约 | 说明 |
+|---------|------|
+| Canonical API 类型（`umber-core`） | Request / Event / Response / Error / Invocation / Usage |
+| 稳定 C ABI（`umber-ffi`） | 拉取式流；`umber.h` 由 cbindgen 生成 |
+| Python 绑定（`umber.py`） | 纯标准库 ctypes，包住同一个 C ABI |
+| UISpec 数据契约（`umber-ui`） | schema / 校验 / 状态机 / i18n key（不含视觉实现） |
+
+Adapter 内部、HTTP 传输、事件管线、egui 参考界面**不是接口**——它们的实现
+随时可以变，宿主依赖它们等于依赖一个随时会变的私有形状。
+
+**反模式：把 Runtime 拆开用**（这些都会静默失去保证）：
+
+| 拆件方式 | 丢掉的保证 | 正确做法 |
+|---------|-----------|---------|
+| 把 `umber-*` 源码复制进宿主工程 | 与上游一起演进；许可证与版本追溯 | git / path 依赖整套 crate |
+| 只依赖 `umber-protocol`，自己拼 HTTP/SSE | 终结事件、四段超时、安全重试、部分结果 | 整套依赖，`run_invocation` 驱动 |
+| 自己解析厂商协议与错误码 | 14 类 Canonical 错误、脱敏、厂商差异收敛 | 只面对 Canonical API |
+| 自己管密钥（写进配置 / 日志明文） | 钥匙串回退链、`SecretString` 打码、`redact_json` | `CredentialStore` + 引用式传递 |
+| 自己推断模型上下文 / 能力 | 证据链、字段级优先级、"未知就是未知" | 随包 `catalog.json` + resolver |
+| 给厂商写 `if provider == ...` 分支 | 厂商差异全部收敛进 CompatibilityProfile | 删掉分支，走 Deployment 配置 |
+| 抄 `umber-ui-egui` 的界面代码 | UISpec 契约可替换性 | 宿主自渲染 `SettingsPage` schema |
+
+一句话自检：**如果你在"实现"而不是"调用"，就说明已经越界。**
+AI 代理请同时遵守仓库根的 [AGENTS.md](../AGENTS.md)。
+
 ## 1. 最小接入（Rust）
 
 ```rust

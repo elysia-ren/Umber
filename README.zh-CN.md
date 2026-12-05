@@ -36,7 +36,25 @@
 脱敏       敏感 header 与 JSON key 强制脱敏，密钥输出为 ***
 ```
 
+## 整个嵌入，不要拆件
+
+接入单位是**整个 Runtime**。受支持的接入面只有三个，按宿主语言选一个：
+
+| 宿主语言 | 接入面 |
+|---------|--------|
+| Python | `umber-ffi/bindings/python/umber.py` + `umber_ffi` 动态库 |
+| C / C++ 及一切能调 C ABI 的语言 | `umber-ffi/include/umber.h` + 动态库 |
+| Rust | 把 `umber-*` crate **作为一套**依赖 |
+
+不要复制源码进宿主工程、不要只依赖部分 crate 绕过 Engine、不要重新实现
+协议解析 / 错误映射 / 重试 / 凭据 / 模型知识——上面那些保证只在整条链路
+一起运行时成立，拆走任何一环，剩下的会静默失去保证（照样编译通过，线上
+行为出错）。完整规则见 [AGENTS.md](AGENTS.md)。
+
 ## 仓库结构
+
+下面的 crate 是这**一个** Runtime 的内部构成，不是给宿主挑选的菜单；
+宿主只面对上表三种接入面。
 
 ```text
 umber-core/           Canonical API 契约（Request / Event / Response / Error / Invocation / Usage）

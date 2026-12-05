@@ -43,7 +43,28 @@ Error taxonomy    14 canonical error kinds; hosts never parse HTTP status codes
 Redaction         sensitive headers and JSON keys are redacted; secrets print as ***
 ```
 
+## Embed the runtime, not pieces
+
+The unit of adoption is **the whole runtime**. There are exactly three
+supported integration surfaces — pick one by host language:
+
+| Host language | Surface |
+|---------------|---------|
+| Python | `umber-ffi/bindings/python/umber.py` + the `umber_ffi` dynamic library |
+| C / C++ and anything that can call a C ABI | `umber-ffi/include/umber.h` + the dynamic library |
+| Rust | depend on the `umber-*` crates **as a set** |
+
+Do not copy sources into the host project, do not depend on a subset of the
+crates and bypass the engine, do not reimplement protocol parsing / error
+mapping / retry / credentials / model knowledge — every guarantee above holds
+only when the whole pipeline runs together. Extract a piece and the rest
+silently loses them (it still compiles; it breaks in production). Full rules
+in [AGENTS.md](AGENTS.md).
+
 ## Workspace layout
+
+The crates below are the internal construction of **one** runtime, not a menu
+for hosts to pick from; hosts only ever face the three surfaces above.
 
 ```text
 umber-core/           Canonical API contracts (Request / Event / Response / Error / Invocation / Usage)
