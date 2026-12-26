@@ -188,6 +188,25 @@ impl ProviderPreset {
                 .unwrap_or(false)
     }
 
+    /// 指定计费方式的稳定 id（写盘用；0 = `"payg"`）。
+    pub fn plan_id(&self, plan: usize) -> &'static str {
+        match plan {
+            0 => "payg",
+            i => self.plans.get(i - 1).map(|p| p.id).unwrap_or("payg"),
+        }
+    }
+
+    /// 稳定 id → 计费方式索引；未知 id 返回 `None`（不猜）。
+    pub fn plan_index_of(&self, id: &str) -> Option<usize> {
+        if id == "payg" {
+            return Some(0);
+        }
+        self.plans
+            .iter()
+            .position(|p| p.id == id)
+            .map(|index| index + 1)
+    }
+
     pub fn subtitle_key(&self) -> &'static str {
         self.category.title_key()
     }
@@ -229,16 +248,33 @@ const ZAI_CODING: &[ProviderPlan] = &[ProviderPlan {
     ],
 }];
 
-/// 火山方舟 Coding Plan。官方特别提示：该套餐下不能用 /api/v3（会产生额外费用）。
-const ARK_CODING: &[ProviderPlan] = &[ProviderPlan {
-    id: "coding",
-    name_key: "plan.ark.coding",
-    subscription: true,
-    offerings: &[
-        ProviderOffering::chat("https://ark.cn-beijing.volces.com/api/coding/v3"),
-        ProviderOffering::anthropic("https://ark.cn-beijing.volces.com/api/coding"),
-    ],
-}];
+/// 火山方舟的两种订阅制计费方式（Coding Plan / Agent Plan）。
+///
+/// 官方特别提示：Coding Plan 下不能用 /api/v3（会产生额外费用）。
+/// Agent Plan 是 Coding Plan 的升级订阅（全模态 + 积分计费），官方《快速开始》与
+/// 《ZCode》配置页给出：Anthropic Messages 走 `/api/plan`，Chat Completions 与
+/// Responses 走 `/api/plan/v3`；专属 API Key 与普通方舟 Key 不通用。
+const ARK_PLANS: &[ProviderPlan] = &[
+    ProviderPlan {
+        id: "coding",
+        name_key: "plan.ark.coding",
+        subscription: true,
+        offerings: &[
+            ProviderOffering::chat("https://ark.cn-beijing.volces.com/api/coding/v3"),
+            ProviderOffering::anthropic("https://ark.cn-beijing.volces.com/api/coding"),
+        ],
+    },
+    ProviderPlan {
+        id: "agent",
+        name_key: "plan.ark.agent",
+        subscription: true,
+        offerings: &[
+            ProviderOffering::chat("https://ark.cn-beijing.volces.com/api/plan/v3"),
+            ProviderOffering::responses("https://ark.cn-beijing.volces.com/api/plan/v3"),
+            ProviderOffering::anthropic("https://ark.cn-beijing.volces.com/api/plan"),
+        ],
+    },
+];
 
 /// 阶跃星辰 Step Plan。
 const STEPFUN_STEP_PLAN: &[ProviderPlan] = &[ProviderPlan {
@@ -251,12 +287,20 @@ const STEPFUN_STEP_PLAN: &[ProviderPlan] = &[ProviderPlan {
     ],
 }];
 
-/// Kimi Code 会员额度：只提供 Anthropic 面，与开放平台 API Key 不通用。
+/// Kimi Code 会员额度：与开放平台 API Key 不通用。
+///
+/// 官方《Kimi Code 概览 / 模型配置》：OpenAI（Responses / Chat Completions）base 为
+/// `https://api.kimi.com/coding/v1`，Anthropic 兼容 base 为 `https://api.kimi.com/coding/`
+/// （SDK 自补 `/v1/messages`）；海外站对应 `api.kimi.ai/coding`。
 const MOONSHOT_KIMI_CODE: &[ProviderPlan] = &[ProviderPlan {
     id: "kimi_code",
     name_key: "plan.moonshot.kimi_code",
     subscription: true,
-    offerings: &[ProviderOffering::anthropic("https://api.kimi.com/coding")],
+    offerings: &[
+        ProviderOffering::chat("https://api.kimi.com/coding/v1"),
+        ProviderOffering::responses("https://api.kimi.com/coding/v1"),
+        ProviderOffering::anthropic("https://api.kimi.com/coding"),
+    ],
 }];
 
 /// 阿里云百炼的两种订阅制计费方式（Coding Plan / Token Plan）。
@@ -388,14 +432,45 @@ const HUAWEI_TOKEN_PLAN: &[ProviderPlan] = &[ProviderPlan {
     ],
 }];
 
-/// 京东云言犀 TokenPlan（官方已把 CodingPlan 停止并引导到 TokenPlan）。
-const JDCLOUD_TOKEN_PLAN: &[ProviderPlan] = &[ProviderPlan {
+/// 京东云言犀的两种订阅制计费方式（Coding Plan / TokenPlan）。
+///
+/// 官方《Claude Code 配置》（2026-12-09 更新）：Coding Plan 的 Anthropic base 为
+/// `https://modelservice.jdcloud.com/coding/anthropic`、OpenAI base 为
+/// `.../coding/openai/v1`；TokenPlan 的 OpenAI base 为 `.../tokenPlan/openai/v1`、
+/// Anthropic base 为 `.../tokenPlan/anthropic`。两者与按量 `.../v1` 的 Key 均不通用。
+const JDCLOUD_PLANS: &[ProviderPlan] = &[
+    ProviderPlan {
+        id: "coding",
+        name_key: "plan.jdcloud.coding",
+        subscription: true,
+        offerings: &[
+            ProviderOffering::chat("https://modelservice.jdcloud.com/coding/openai/v1"),
+            ProviderOffering::anthropic("https://modelservice.jdcloud.com/coding/anthropic"),
+        ],
+    },
+    ProviderPlan {
+        id: "token_plan",
+        name_key: "plan.jdcloud.token_plan",
+        subscription: true,
+        offerings: &[
+            ProviderOffering::chat("https://modelservice.jdcloud.com/tokenPlan/openai/v1"),
+            ProviderOffering::anthropic("https://modelservice.jdcloud.com/tokenPlan/anthropic"),
+        ],
+    },
+];
+
+/// 商汤日日新 Token Plan（订阅，公测）。
+///
+/// 官方文档：OpenAI 兼容 base 为 `https://token.sensenova.cn/v1`，Anthropic 兼容 base 为
+/// `https://token.sensenova.cn`（SDK 自补 `/v1/messages`）。按量付费仍走
+/// `https://api.sensenova.cn/compatible-mode/v2`，两者的 Key 与地址不通用。
+const SENSENOVA_TOKEN_PLAN: &[ProviderPlan] = &[ProviderPlan {
     id: "token_plan",
-    name_key: "plan.jdcloud.token_plan",
+    name_key: "plan.sensenova.token_plan",
     subscription: true,
     offerings: &[
-        ProviderOffering::chat("https://modelservice.jdcloud.com/tokenPlan/openai/v1"),
-        ProviderOffering::anthropic("https://modelservice.jdcloud.com/tokenPlan/anthropic"),
+        ProviderOffering::chat("https://token.sensenova.cn/v1"),
+        ProviderOffering::anthropic("https://token.sensenova.cn"),
     ],
 }];
 
@@ -442,9 +517,8 @@ const QIANFAN_TOKEN_PLAN: &[ProviderPlan] = &[
 /// 填 Model ID，而不是显示不存在的型号（§X.16）。它们依然值得存在——预置的价值
 /// 首先是**端点与协议的正确答案**，那部分逐条核过官方文档。
 /// 一旦上游收录，就把 id 从这份名单挪进该预置的 `catalog_provider_ids`。
-pub const PRESETS_WITHOUT_CATALOG: &[&str] = &[
-    "iflytek", "internlm", "huawei", "jdcloud", "antling", "telecom",
-];
+pub const PRESETS_WITHOUT_CATALOG: &[&str] =
+    &["iflytek", "internlm", "jdcloud", "telecom", "qianfan"];
 
 /// 内置厂商预置。**国内厂商在前**，各组内按常见程度排序。
 pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
@@ -469,7 +543,9 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
             // 注意区分两件事（官方 2026-04-24 公告）：
             //   被下线的是**模型名** deepseek-chat / deepseek-reasoner（2026-07-24 停止），
             //   不是 Chat Completions 这个端点。现行模型名：deepseek-flash
-            //   （= DeepSeek-V4.1-Flash-1017）与 deepseek-v4-pro。
+            //   （= DeepSeek-V4.1-Flash-1214）与 deepseek-v4-pro（= DeepSeek-V4-Pro-0813）；
+            //   旧名 deepseek-v4-flash / deepseek-v4-flash-vision-exp 已退役（仍接受，
+            //   由 V4.1-Flash-1214 承接并按 Flash 计费）。
             ProviderOffering::responses("https://api.deepseek.com"),
             ProviderOffering::chat("https://api.deepseek.com"),
             ProviderOffering::anthropic("https://api.deepseek.com/anthropic"),
@@ -484,7 +560,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://open.bigmodel.cn/usercenter/apikeys"),
         doc_url: Some("https://docs.bigmodel.cn"),
         badge: "智",
-        catalog_provider_ids: &["zhipuai", "zhipuai-coding-plan"],
+        catalog_provider_ids: &["zhipuai", "zhipuai-coding-plan", "bigmodel"],
         offerings: &[
             ProviderOffering::chat("https://open.bigmodel.cn/api/paas/v4"),
             // 官方原文：Response API 的基址是 https://open.bigmodel.cn/api/v1，
@@ -508,6 +584,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
             "alibaba-cn",
             "alibaba-coding-plan-cn",
             "alibaba-token-plan-cn",
+            "dashscope",
         ],
         offerings: &[
             ProviderOffering::chat("https://dashscope.aliyuncs.com/compatible-mode/v1"),
@@ -527,7 +604,13 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://platform.kimi.com/console/api-keys"),
         doc_url: Some("https://platform.kimi.com/docs"),
         badge: "K",
-        catalog_provider_ids: &["moonshotai", "moonshotai-cn", "kimi-for-coding"],
+        catalog_provider_ids: &[
+            "moonshotai",
+            "moonshotai-cn",
+            "kimi-code-plan-cn",
+            "kimi-code-plan-global",
+            "moonshot",
+        ],
         offerings: &[
             ProviderOffering::chat("https://api.moonshot.cn/v1"),
             ProviderOffering::responses("https://api.moonshot.cn/v1"),
@@ -551,7 +634,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
             // 官方 Messages（Anthropic 兼容）端点，非 Coding Plan 专属
             ProviderOffering::anthropic("https://ark.cn-beijing.volces.com/api/compatible"),
         ],
-        plans: ARK_CODING,
+        plans: ARK_PLANS,
     },
     ProviderPreset {
         id: "minimax",
@@ -567,9 +650,9 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
             "minimax-coding-plan",
             "minimax-cn-coding-plan",
         ],
-        // MiniMax 的 Token Plan（原 Coding Plan）**没有独立端点**：官方文档里订阅与
-        // 按量用的是同一个 base URL，区分物是 Subscription Key。因此这里不设「计费
-        // 方式」，用户订阅后直接把 Key 换成订阅 Key 即可。
+        // MiniMax 的 M Plan（原 Token Plan / Coding Plan）**没有独立端点**：官方文档里
+        // 订阅与按量用的是同一个 base URL，区分物是订阅 Key（控制台「订阅管理 > M Plan」
+        // 获取）。因此这里不设「计费方式」，用户订阅后直接把 Key 换成订阅 Key 即可。
         offerings: &[
             // 国内站：api.minimax.chat 已过期，官方文档现行域名为 api.minimax.cn
             // （国际站为 api.minimax.io，见 docs 的国内/国际两套）
@@ -613,7 +696,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         offerings: &[ProviderOffering::chat(
             "https://api.sensenova.cn/compatible-mode/v2",
         )],
-        plans: &[],
+        plans: SENSENOVA_TOKEN_PLAN,
     },
     ProviderPreset {
         id: "zai",
@@ -641,8 +724,8 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://console.bce.baidu.com/iam/#/iam/apikey/list"),
         doc_url: Some("https://cloud.baidu.com/doc/qianfan/index.html"),
         badge: "百",
-        // 上游目录暂无 baidu 条目：界面会显示"目录无该厂商数据，请刷新模型列表"
-        catalog_provider_ids: &["baidu", "qianfan"],
+        // 上游目录暂无 baidu/qianfan 条目：界面会显示"目录无该厂商数据，请刷新模型列表"
+        catalog_provider_ids: &[],
         offerings: &[
             ProviderOffering::chat("https://qianfan.baidubce.com/v2"),
             ProviderOffering::responses("https://qianfan.baidubce.com/v2"),
@@ -664,7 +747,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://cloud.tencent.com/document/product/1823/130078"),
         doc_url: Some("https://cloud.tencent.com/document/product/1823"),
         badge: "腾",
-        catalog_provider_ids: &["tencent", "hunyuan"],
+        catalog_provider_ids: &["tencent"],
         offerings: &[
             ProviderOffering::chat("https://tokenhub.tencentmaas.com/v1"),
             ProviderOffering::anthropic("https://tokenhub.tencentmaas.com"),
@@ -685,6 +768,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
             "xiaomi-token-plan-cn",
             "xiaomi-token-plan-sgp",
             "xiaomi-token-plan-ams",
+            "xiaomi_mimo",
         ],
         offerings: &[
             // 官方《First API Call》：OpenAI 兼容 https://api.xiaomimimo.com/v1
@@ -728,6 +812,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
             "tencent-tokenhub",
             "tencent-coding-plan",
             "tencent-token-plan",
+            "tencent-token-plan-intl",
         ],
         offerings: &[
             // 官方《API 使用说明》：广州 https://tokenhub.tencentmaas.com（新加坡为 -intl）
@@ -760,18 +845,20 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         name_key: "provider.internlm",
         category: ProviderCategory::China,
         keyless: false,
-        key_url: Some("https://chat.intern-ai.org.cn/"),
-        doc_url: Some("https://internlm.intern-ai.org.cn/doc/"),
+        key_url: Some("https://discovery.intern-ai.org.cn/token-plan/home"),
+        doc_url: Some(
+            "https://discovery.intern-ai.org.cn/token-plan/home?dockey=07-agent-tools.md",
+        ),
         badge: "书",
         catalog_provider_ids: &[],
         offerings: &[
-            // 官方《服务迁移说明》：2026-11-09 起原入口只保留 Intern-S2（其他 model id
-            // 自动转发），**2027-01-26 原入口停用**，服务迁往「书生·端砚」。
-            // 端点本身仍有效，届时改到新平台即可。
-            // 官方《Chat》：OpenAI 兼容 base 含 /api/v1
-            ProviderOffering::chat("https://chat.intern-ai.org.cn/api/v1"),
-            // 官方《接入 Claude Code》：POST /v1/messages，且官方明确用 x-api-key
-            ProviderOffering::anthropic("https://chat.intern-ai.org.cn"),
+            // 官方《服务迁移说明》（2026-10-26）：2026-11-09 起原入口只保留 Intern-S2，
+            // **2027-01-26 原入口停用**，服务由「书生·端砚」（Intern InkStone）承接。
+            // 端砚《接入 Agent 工具》：OpenAI base 为 https://discovery-api.intern-ai.org.cn/v1
+            // （Chat Completions 与 Responses 同 base），Anthropic base 为裸域名。
+            ProviderOffering::chat("https://discovery-api.intern-ai.org.cn/v1"),
+            ProviderOffering::responses("https://discovery-api.intern-ai.org.cn/v1"),
+            ProviderOffering::anthropic("https://discovery-api.intern-ai.org.cn"),
         ],
         plans: &[],
     },
@@ -783,12 +870,12 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://console.huaweicloud.com/modelarts/"),
         doc_url: Some("https://support.huaweicloud.com/maas/index.html"),
         badge: "华",
-        catalog_provider_ids: &[],
+        catalog_provider_ids: &["huawei-maas", "huawei_maas"],
         offerings: &[
             // 官方原文：OpenAI SDK 的 base_url 设为 https://api.modelarts-maas.com/openai/v1
             // （该兼容接口目前仅「西南-贵阳一」地域开通）
             ProviderOffering::chat("https://api.modelarts-maas.com/openai/v1"),
-            // 官方 Clauude Code 文档给出的 Anthropic 兼容 base
+            // 官方 Claude Code 文档给出的 Anthropic 兼容 base
             ProviderOffering::anthropic("https://api.modelarts-maas.com/anthropic"),
         ],
         plans: HUAWEI_TOKEN_PLAN,
@@ -805,9 +892,9 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         offerings: &[
             // 官方《调用服务》：预置服务 base 为 https://modelservice.jdcloud.com/v1
             ProviderOffering::chat("https://modelservice.jdcloud.com/v1"),
-            // 按量预置服务是否提供 Anthropic 面官方未说明 → 不声明，只在 TokenPlan 下声明
+            // 按量预置服务是否提供 Anthropic 面官方未说明 → 不声明，只在订阅套餐下声明
         ],
-        plans: JDCLOUD_TOKEN_PLAN,
+        plans: JDCLOUD_PLANS,
     },
     ProviderPreset {
         id: "antling",
@@ -817,7 +904,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://developer.ant-ling.com/zh-CN/docs/getting-started/quickstart/"),
         doc_url: Some("https://developer.ant-ling.com/zh-CN/docs/api-reference/"),
         badge: "蚂",
-        catalog_provider_ids: &[],
+        catalog_provider_ids: &["bailing"],
         offerings: &[
             // 官方 OpenAI SDK 示例：base_url = https://api.ant-ling.com/v1
             ProviderOffering::chat("https://api.ant-ling.com/v1"),
@@ -886,7 +973,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://aistudio.google.com/app/apikey"),
         doc_url: Some("https://aistudio.google.com/docs"),
         badge: "G",
-        catalog_provider_ids: &["google"],
+        catalog_provider_ids: &["google", "gemini"],
         offerings: &[
             ProviderOffering::gemini("https://generativelanguage.googleapis.com"),
             // 官方《OpenAI compatibility》：base_url = .../v1beta/openai/
@@ -899,15 +986,17 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         name_key: "provider.xai",
         category: ProviderCategory::Official,
         keyless: false,
-        key_url: Some("https://console.x.ai/home"),
-        doc_url: Some("https://docs.x.ai/overview"),
+        key_url: Some("https://console.x.ai/team/default/api-keys"),
+        doc_url: Some("https://docs.grok.com/developers/quickstart"),
         badge: "X",
         catalog_provider_ids: &["xai"],
         offerings: &[
             // 官方对比表把 Chat Completions 标为 "Deprecated / legacy"：新能力先进
             // Responses。因此 Responses 放首位作默认，Chat 仍保留可用（未公布下线日期）。
-            ProviderOffering::responses("https://api.x.ai/v1"),
-            ProviderOffering::chat("https://api.x.ai/v1"),
+            // 2026-12 品牌与域名迁移：官方 SDK 默认 base 改为 https://api.grok.com/v1
+            // （docs.grok.com），旧的 https://api.x.ai/v1 继续可用。
+            ProviderOffering::responses("https://api.grok.com/v1"),
+            ProviderOffering::chat("https://api.grok.com/v1"),
         ],
         plans: &[],
     },
@@ -951,17 +1040,16 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://www.perplexity.ai/settings/api"),
         doc_url: Some("https://docs.perplexity.ai/docs/getting-started/overview"),
         badge: "P",
-        catalog_provider_ids: &["perplexity"],
+        catalog_provider_ids: &["perplexity", "perplexity-agent", "perplexity_orchestrator"],
         offerings: &[
-            // 官方 2026-09-27 起结束 Sonar 的 Chat Completions 支持：
-            //   · Responses 走新的 Agent API（base .../v1，规范端点 /v1/agent，
-            //     /v1/responses 为官方别名）——放首位作默认；
-            //   · Chat / Messages 仍走 Router（官方称 "the old /router/v1 base URL
-            //     keeps working"）；Orchestrator（/orchestrator/v1）是其 private
-            //     preview 继任者，等 GA 再切。
-            ProviderOffering::responses("https://api.perplexity.ai/v1"),
-            ProviderOffering::chat("https://api.perplexity.ai/router/v1"),
-            ProviderOffering::anthropic("https://api.perplexity.ai/router"),
+            // 官方 Orchestrator API（2026-11-17 上线，现已 GA）：一个 Key 调
+            // Anthropic / OpenAI / Google / xAI / 开源模型，支持 Chat Completions、
+            // Responses、Anthropic Messages 与 Gemini generateContent 四种格式。
+            // 旧的 Router（/router/v1）与 Agent API（/v1）仍可用，新接入走 Orchestrator。
+            ProviderOffering::responses("https://api.perplexity.ai/orchestrator/v1"),
+            ProviderOffering::chat("https://api.perplexity.ai/orchestrator/v1"),
+            ProviderOffering::anthropic("https://api.perplexity.ai/orchestrator"),
+            ProviderOffering::gemini("https://api.perplexity.ai/orchestrator"),
         ],
         plans: &[],
     },
@@ -1029,7 +1117,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://api.together.xyz/settings/api-keys"),
         doc_url: Some("https://docs.together.ai/intro"),
         badge: "T",
-        catalog_provider_ids: &["togetherai"],
+        catalog_provider_ids: &["togetherai", "together_ai"],
         offerings: &[
             // 官方现行文档只用 api.together.ai；旧的 api.together.xyz 在文档中已不再出现。
             ProviderOffering::chat("https://api.together.ai/v1"),
@@ -1048,7 +1136,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://app.fireworks.ai/settings/users/api-keys"),
         doc_url: Some("https://docs.fireworks.ai/getting-started/introduction"),
         badge: "F",
-        catalog_provider_ids: &["fireworks", "fireworks-ai"],
+        catalog_provider_ids: &["fireworks-ai", "fireworks_ai"],
         offerings: &[
             ProviderOffering::chat("https://api.fireworks.ai/inference/v1"),
             ProviderOffering::responses("https://api.fireworks.ai/inference/v1"),
@@ -1064,7 +1152,7 @@ pub const BUILTIN_PRESETS: &[ProviderPreset] = &[
         key_url: Some("https://build.nvidia.com/settings/api-keys"),
         doc_url: Some("https://docs.api.nvidia.com/nim/reference/llm-apis"),
         badge: "N",
-        catalog_provider_ids: &["nvidia"],
+        catalog_provider_ids: &["nvidia", "nvidia_nim"],
         offerings: &[ProviderOffering::chat(
             "https://integrate.api.nvidia.com/v1",
         )],

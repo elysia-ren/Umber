@@ -52,6 +52,30 @@ pub fn trim_trailing_action<'a>(base: &'a str, action: &str) -> &'a str {
         .unwrap_or_else(|| base.trim_end_matches('/'))
 }
 
+/// 请求里出现 Audio/Video 块时，不支持它们的协议应显式报 Unsupported，
+/// 而不是静默丢弃（否则用户输入会无声消失）。
+pub(crate) fn reject_unsupported_media(
+    request: &umber_core::request::GenerateRequest,
+) -> Result<(), umber_core::error::ModelError> {
+    let has_unsupported = request.messages.iter().any(|m| {
+        m.content.iter().any(|b| {
+            matches!(
+                b,
+                umber_core::content::ContentBlock::Audio(_)
+                    | umber_core::content::ContentBlock::Video(_)
+            )
+        })
+    });
+    if has_unsupported {
+        return Err(umber_core::error::ModelError::Unsupported(
+            umber_core::error::ErrorDetail::new(
+                "audio/video content blocks are not supported by this protocol",
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

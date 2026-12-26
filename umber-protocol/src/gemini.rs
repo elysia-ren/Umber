@@ -30,10 +30,10 @@ use umber_engine::{CancelToken, ProviderStream, StreamAssembler};
 use umber_model::deployment::{Deployment, Endpoint, ProtocolKind};
 use umber_provider::{AdapterDescriptor, DiscoveredModel, ProviderAdapter};
 
-use crate::errors::{extract_code_message, map_status, refine};
+use crate::errors::{extract_code_message, map_status_with_retry, map_stream_error, refine};
 use crate::jsonh;
 use crate::sse::SseAssembler;
-use crate::transport::{Headers, HttpResponse, HttpTransport};
+use crate::transport::{retry_after_ms, Headers, HttpResponse, HttpTransport};
 use crate::trim_trailing_action;
 use crate::worker::ChannelStream;
 
@@ -43,12 +43,7 @@ pub struct GeminiAdapter {
 
 /// 统一推理档位 → thinkingBudget 映射（总案 §21.1）。
 pub fn effort_to_thinking_budget(effort: ReasoningEffort) -> i64 {
-    match effort {
-        ReasoningEffort::Minimal => 0,
-        ReasoningEffort::Low => 1024,
-        ReasoningEffort::Medium => 8192,
-        ReasoningEffort::High => 24576,
-    }
+    umber_model::effort::gemini_thinking_budget(effort)
 }
 
 impl GeminiAdapter {
@@ -75,9 +70,14 @@ impl GeminiAdapter {
         headers
     }
 
-    fn map_error(status: u16, body: &serde_json::Value) -> ModelError {
+    fn map_error(status: u16, body: &serde_json::Value, headers: &Headers) -> ModelError {
         let (code, message) = extract_code_message(body);
-        let base = map_status(status, code.clone(), message.clone());
+        let base = map_status_with_retry(
+            status,
+            code.clone(),
+            message.clone(),
+            retry_after_ms(headers),
+        );
         refine(base, code.as_deref(), &message)
     }
 }
@@ -102,7 +102,12 @@ impl ProviderAdapter for GeminiAdapter {
             .transport
             .get(&url, &Self::headers(credentials, credential_ref))?
         {
-            HttpResponse::Json { status, body } if (200..300).contains(&status) => {
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } if (200..300).contains(&status) => {
+                let _ = headers;
                 let mut models = Vec::new();
                 if let Some(items) = jsonh::as_array(&body, "models") {
                     for item in items {
@@ -130,8 +135,21 @@ impl ProviderAdapter for GeminiAdapter {
                 }
                 Ok(models)
             }
-            HttpResponse::Json { status, body } => Err(Self::map_error(status, &body)),
-            HttpResponse::Text { status, body } => Err(map_status(status, None, body)),
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } => Err(Self::map_error(status, &body, &headers)),
+            HttpResponse::Text {
+                status,
+                body,
+                headers,
+            } => Err(map_status_with_retry(
+                status,
+                None,
+                body,
+                retry_after_ms(&headers),
+            )),
             HttpResponse::Sse { .. } => Err(ModelError::InvalidRequest(ErrorDetail::new(
                 "discovery returned an event stream",
             ))),
@@ -156,7 +174,7 @@ impl ProviderAdapter for GeminiAdapter {
             HttpResponse::Sse { lines } => {
                 let cancel = CancelToken::new();
                 let mut sse = SseAssembler::new();
-                let mut parser = GeminiStreamParser::new();
+                let mut parser = GeminiStreamParser::new(request.reasoning.exclude);
                 // Gemini 以流 EOF 收尾；追加哨兵行触发 Completed 合成（§23.1）
                 const EOF_SENTINEL: &str = "\u{0}umer-eof";
                 let mut eof_sent = false;
@@ -177,27 +195,42 @@ impl ProviderAdapter for GeminiAdapter {
                     Box::new(chained),
                     move |line, out| {
                         if line == EOF_SENTINEL {
+                            if let Some(event) = sse.finish() {
+                                if !parser.line(&event.data, out) {
+                                    return false;
+                                }
+                            }
                             parser.finish(out);
                             return false;
                         }
                         if let Some(event) = sse.feed_line(line) {
-                            parser.line(&event.data, out);
+                            if !parser.line(&event.data, out) {
+                                return false;
+                            }
                         }
                         true
                     },
                 )))
             }
-            HttpResponse::Json { status, body } if !(200..300).contains(&status) => {
-                Err(Self::map_error(status, &body))
-            }
-            HttpResponse::Json { status: _, body } => {
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } if !(200..300).contains(&status) => Err(Self::map_error(status, &body, &headers)),
+            HttpResponse::Json { body, .. } => {
                 // 2xx JSON 体：Gemini 在非流式 200 响应里返回拦截等结果，
-                // 直接送入解析器（不走 SSE 装配），EOF 哨兵触发 Completed
+                // 直接送入解析器（不走 SSE 装配），EOF 哨兵触发 Completed。
+                // 若服务端忽略 alt=sse 返回数组，则逐项喂入。
                 let cancel = CancelToken::new();
-                let mut parser = GeminiStreamParser::new();
-                let body_line = body.to_string();
+                let mut parser = GeminiStreamParser::new(request.reasoning.exclude);
+                let lines_vec: Vec<String> = match &body {
+                    serde_json::Value::Array(items) => {
+                        items.iter().map(|v| v.to_string()).collect()
+                    }
+                    other => vec![other.to_string()],
+                };
                 let mut lines: Box<dyn Iterator<Item = Result<String, ModelError>> + Send> =
-                    Box::new(std::iter::once(Ok(body_line)));
+                    Box::new(lines_vec.into_iter().map(Ok));
                 let mut eof_sent = false;
                 const EOF_SENTINEL: &str = "\u{0}umer-eof-json";
                 let chained = std::iter::from_fn(move || match lines.next() {
@@ -219,12 +252,20 @@ impl ProviderAdapter for GeminiAdapter {
                             parser.finish(out);
                             return false;
                         }
-                        parser.line(line, out);
-                        true
+                        parser.line(line, out)
                     },
                 )))
             }
-            HttpResponse::Text { status, body } => Err(map_status(status, None, body)),
+            HttpResponse::Text {
+                status,
+                body,
+                headers,
+            } => Err(map_status_with_retry(
+                status,
+                None,
+                body,
+                retry_after_ms(&headers),
+            )),
         }
     }
 }
@@ -270,6 +311,22 @@ pub fn build_request_body(
                 ContentBlock::Image(i) => match &i.source {
                     umber_core::content::MediaSource::Url { url } => {
                         parts.push(json!({"fileData": {"mimeType": "image/*", "fileUri": url}}));
+                    }
+                    umber_core::content::MediaSource::Base64 { media_type, data } => {
+                        parts.push(json!({"inlineData": {"mimeType": media_type, "data": data}}));
+                    }
+                },
+                ContentBlock::Audio(a) => match &a.source {
+                    umber_core::content::MediaSource::Url { url } => {
+                        parts.push(json!({"fileData": {"mimeType": "audio/*", "fileUri": url}}));
+                    }
+                    umber_core::content::MediaSource::Base64 { media_type, data } => {
+                        parts.push(json!({"inlineData": {"mimeType": media_type, "data": data}}));
+                    }
+                },
+                ContentBlock::Video(v) => match &v.source {
+                    umber_core::content::MediaSource::Url { url } => {
+                        parts.push(json!({"fileData": {"mimeType": "video/*", "fileUri": url}}));
                     }
                     umber_core::content::MediaSource::Base64 { media_type, data } => {
                         parts.push(json!({"inlineData": {"mimeType": media_type, "data": data}}));
@@ -444,23 +501,30 @@ pub fn to_gemini_schema(schema: &serde_json::Value) -> serde_json::Value {
 struct GeminiStreamParser {
     assembler: StreamAssembler,
     text_open: bool,
+    reasoning_open: bool,
     text_block: BlockId,
+    reasoning_block: BlockId,
     tool_seq: u64,
     saw_tool_call: bool,
     finish: Option<StopReason>,
     usage: Option<Usage>,
+    /// `ReasoningConfig.exclude = true`：不返回推理内容（§21.1）。
+    exclude_reasoning: bool,
 }
 
 impl GeminiStreamParser {
-    fn new() -> Self {
+    fn new(exclude_reasoning: bool) -> Self {
         Self {
             assembler: StreamAssembler::new(),
             text_open: false,
+            reasoning_open: false,
             text_block: BlockId::from("gemini-text"),
+            reasoning_block: BlockId::from("gemini-reasoning"),
             tool_seq: 0,
             saw_tool_call: false,
             finish: None,
             usage: None,
+            exclude_reasoning,
         }
     }
 
@@ -469,21 +533,32 @@ impl GeminiStreamParser {
         out.push(event);
     }
 
-    fn line(&mut self, data: &str, out: &mut Vec<ModelEvent>) {
+    /// 返回 false 表示流内出现错误、应停止读取。
+    fn line(&mut self, data: &str, out: &mut Vec<ModelEvent>) -> bool {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-            return;
+            return true;
         };
 
-        // 无 candidates 且被安全拦截 → ContentFiltered（§28）
+        // 流内错误（HTTP 200 的 SSE / 2xx JSON 里带 error 对象）
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let (code, message) = extract_code_message(&serde_json::json!({ "error": err }));
+            out.push(ModelEvent::Failed {
+                error: map_stream_error(code.as_deref(), message),
+            });
+            return false;
+        }
+
+        // 被安全拦截 → ContentFiltered（§28）；candidates 为空数组时也要检查
+        if let Some(reason) = jsonh::at_str(&v, &["promptFeedback", "blockReason"]) {
+            let mut d = ErrorDetail::new(format!("prompt blocked: {reason}"));
+            d.provider_code = Some(reason.to_string());
+            out.push(ModelEvent::Failed {
+                error: ModelError::ContentFiltered(d),
+            });
+            return false;
+        }
         if v.get("candidates").map(|c| c.is_null()).unwrap_or(true) {
-            if let Some(reason) = jsonh::at_str(&v, &["promptFeedback", "blockReason"]) {
-                let mut d = ErrorDetail::new(format!("prompt blocked: {reason}"));
-                d.provider_code = Some(reason.to_string());
-                out.push(ModelEvent::Failed {
-                    error: ModelError::ContentFiltered(d),
-                });
-            }
-            return;
+            return true;
         }
 
         if let Some(u) = v.get("usageMetadata").filter(|u| !u.is_null()) {
@@ -498,32 +573,57 @@ impl GeminiStreamParser {
         }
 
         let Some(candidates) = jsonh::as_array(&v, "candidates") else {
-            return;
+            return true;
         };
         let Some(candidate) = candidates.first() else {
-            return;
+            return true;
         };
         if let Some(parts) = jsonh::at(candidate, &["content", "parts"]).and_then(|p| p.as_array())
         {
             for part in parts {
                 if let Some(text) = jsonh::as_str(part, "text") {
                     if !text.is_empty() {
-                        if !self.text_open {
-                            self.text_open = true;
+                        // Gemini 的思考片段带 `thought: true`：归入 Reasoning，
+                        // 不能混进正文（否则用户看到"答案里夹着思考过程"）
+                        let is_thought =
+                            part.get("thought").and_then(|v| v.as_bool()) == Some(true);
+                        if is_thought && self.exclude_reasoning {
+                            // 宿主明确不要推理内容：跳过思考片段
+                        } else if is_thought {
+                            if !self.reasoning_open {
+                                self.reasoning_open = true;
+                                self.emit(
+                                    out,
+                                    ModelEvent::ReasoningStarted {
+                                        block_id: self.reasoning_block.clone(),
+                                    },
+                                );
+                            }
                             self.emit(
                                 out,
-                                ModelEvent::TextStarted {
+                                ModelEvent::ReasoningDelta {
+                                    block_id: self.reasoning_block.clone(),
+                                    delta: text.to_string(),
+                                },
+                            );
+                        } else {
+                            if !self.text_open {
+                                self.text_open = true;
+                                self.emit(
+                                    out,
+                                    ModelEvent::TextStarted {
+                                        block_id: self.text_block.clone(),
+                                    },
+                                );
+                            }
+                            self.emit(
+                                out,
+                                ModelEvent::TextDelta {
                                     block_id: self.text_block.clone(),
+                                    delta: text.to_string(),
                                 },
                             );
                         }
-                        self.emit(
-                            out,
-                            ModelEvent::TextDelta {
-                                block_id: self.text_block.clone(),
-                                delta: text.to_string(),
-                            },
-                        );
                     }
                 }
                 if let Some(call) = part.get("functionCall") {
@@ -560,9 +660,18 @@ impl GeminiStreamParser {
                 _ => StopReason::EndTurn,
             });
         }
+        true
     }
 
     fn finish(&mut self, out: &mut Vec<ModelEvent>) {
+        if self.reasoning_open {
+            self.emit(
+                out,
+                ModelEvent::ReasoningEnded {
+                    block_id: self.reasoning_block.clone(),
+                },
+            );
+        }
         if self.text_open {
             self.emit(
                 out,

@@ -17,6 +17,9 @@ pub struct SourceLicense {
 }
 
 /// 允许再分发（进 Bundled Catalog）的许可证白名单。
+///
+/// `"Provider Terms"` 对应官方覆盖层：它只记录人工核对过的**事实性元数据**
+/// （模型 ID、上下文上限、价格数字等），不复制厂商文档原文，因此可随包。
 pub const REDISTRIBUTABLE: &[&str] = &[
     "MIT",
     "Apache-2.0",
@@ -24,10 +27,11 @@ pub const REDISTRIBUTABLE: &[&str] = &[
     "CC-BY-4.0",
     "CC-BY-SA-4.0",
     "BSD-3-Clause",
+    "Provider Terms",
 ];
 
 /// 仅可用于构建时参考、不得随包分发的许可证。
-pub const REFERENCE_ONLY: &[&str] = &["Proprietary", "CC-BY-NC-4.0", "unknown"];
+pub const REFERENCE_ONLY: &[&str] = &["Proprietary", "CC-BY-NC-4.0", "unknown", "reference-only"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LicenseDecision {
@@ -108,6 +112,16 @@ mod tests {
         for expected in ["models_dev", "litellm", "openrouter", "official"] {
             assert!(names.contains(&expected), "缺少 {expected} 的许可声明");
         }
+    }
+
+    #[test]
+    fn official_overlay_is_distributable() {
+        // 官方覆盖层是人工核对的事实性元数据，必须能进入随包 Catalog
+        let (_, license, _) = builtin_licenses()
+            .into_iter()
+            .find(|(n, _, _)| *n == "official")
+            .unwrap();
+        assert_eq!(decide(license), LicenseDecision::Distributable);
     }
 
     #[test]

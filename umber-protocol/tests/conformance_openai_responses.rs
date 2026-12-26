@@ -239,4 +239,84 @@ fn system_becomes_instructions_and_store_is_false() {
     assert_eq!(body["stream"], true);
     assert_eq!(body["input"][0]["role"], "user");
     assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+    // store=false 时必须请求加密推理内容，否则多轮工具调用无法回放
+    assert_eq!(body["include"][0], "reasoning.encrypted_content");
+}
+
+#[test]
+fn fixture_response_incomplete_event_maps_to_max_tokens() {
+    let sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"截断\"}\n\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+    );
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.enqueue_sse(200, sse);
+    let adapter = OpenAiResponsesAdapter::new(transport);
+    let request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    let (events, outcome) = execute_through_engine(&adapter, &request);
+    cassert::check_single_terminal(&events).unwrap();
+    let response = outcome.response.expect("must complete");
+    assert_eq!(response.stop_reason, StopReason::MaxTokens);
+    assert_eq!(response.text_content(), "截断");
+}
+
+#[test]
+fn fixture_stream_error_event_maps_by_code() {
+    let sse = "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_prompt\",\"message\":\"bad prompt\"}}\n\n";
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.enqueue_sse(200, sse);
+    let adapter = OpenAiResponsesAdapter::new(transport);
+    let request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    let (events, outcome) = execute_through_engine(&adapter, &request);
+    let terminal = cassert::terminal(&events).unwrap();
+    match &terminal.event {
+        umber_core::event::ModelEvent::Failed { error } => {
+            assert!(matches!(error, ModelError::InvalidRequest(_)));
+            assert!(!error.retryable());
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(outcome.response.is_none());
+}
+
+#[test]
+fn reasoning_exclude_suppresses_reasoning_but_keeps_tool_calls() {
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.enqueue_sse(200, REASONING_TOOL_SSE);
+    let adapter = OpenAiResponsesAdapter::new(transport);
+    let mut request = GenerateRequest::new(deployment().id, vec![Message::user("杭州天气")]);
+    request.reasoning.exclude = true;
+    let (events, outcome) = execute_through_engine(&adapter, &request);
+    assert!(!events.iter().any(|e| matches!(
+        e.event,
+        umber_core::event::ModelEvent::ReasoningDelta { .. }
+    )));
+    let response = outcome.response.expect("must complete");
+    assert!(!response
+        .content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Reasoning(_))));
+    assert_eq!(response.stop_reason, StopReason::ToolUse);
+    assert_eq!(response.tool_calls().count(), 1);
+}
+
+#[test]
+fn fixture_429_retry_after_header_is_parsed() {
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.enqueue_json_with_headers(
+        429,
+        serde_json::json!({"error": {"message": "slow down", "code": "rate_limit_exceeded"}}),
+        vec![("Retry-After".into(), "2".into())],
+    );
+    let adapter = OpenAiResponsesAdapter::new(transport);
+    let request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    let err = match adapter.execute(&request, &endpoint(), &deployment(), &credentials(), &key()) {
+        Err(e) => e,
+        Ok(_) => panic!("expected error"),
+    };
+    match err {
+        ModelError::RateLimited { retry_after_ms, .. } => assert_eq!(retry_after_ms, Some(2000)),
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
 }

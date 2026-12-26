@@ -73,11 +73,11 @@ impl FallbackChain {
         self
     }
 
-    /// 当前实际能服务的层级（按 get 探测）。
+    /// 当前实际能服务的层级（写入探针探测）。
     ///
-    /// 未存任何条目时返回最高优先级层——它才是**将用于写入**的层。
+    /// 未存任何条目时也返回真正可写的层——它才是**将用于写入**的层。
     pub fn active_tier(&self) -> Option<CredentialTier> {
-        self.tiers.first().map(|(tier, _)| tier.clone())
+        self.probe()
     }
 
     /// 上一次操作中发生的层级失败（诊断 / UI 提示）。
@@ -131,7 +131,7 @@ impl CredentialStore for FallbackChain {
     fn set(&self, reference: &CredentialRef, secret: SecretString) -> Result<(), CredentialError> {
         let mut last_error = None;
         let mut wrote_any = false;
-        for (index, (tier, store)) in self.tiers.iter().enumerate() {
+        for (tier, store) in &self.tiers {
             match store.set(reference, secret.clone()) {
                 Ok(()) => {
                     wrote_any = true;
@@ -143,7 +143,6 @@ impl CredentialStore for FallbackChain {
                     self.record_failure(tier, e.to_string());
                     last_error = Some(e);
                     // 最高优先级层失败时，继续尝试下一层（回退语义）
-                    let _ = index;
                 }
             }
         }
@@ -250,6 +249,13 @@ mod tests {
             CredentialTier::EncryptedFile.label_key(),
             "credential.tier.encrypted_file"
         );
+    }
+
+    /// 回归：active_tier 必须反映真正可写的层，而不是列表里的第一个。
+    #[test]
+    fn active_tier_skips_broken_tiers() {
+        let chain = chain();
+        assert_eq!(chain.active_tier(), Some(CredentialTier::EncryptedFile));
     }
 
     #[test]

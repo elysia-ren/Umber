@@ -31,6 +31,8 @@ pub enum ConnectionTestState {
     },
     Failed {
         reason_key: String,
+        /// 已脱敏的原文诊断（可为空）。
+        detail: String,
     },
 }
 
@@ -67,6 +69,10 @@ pub struct SavedSettings {
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    /// 计费方式 id（`"payg"` / 套餐 id，如 `"coding"`）。
+    /// 旧版配置没有这个字段：`default` 使其照常读入并回落到按量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     /// 凭据存储里是否已有这个 provider 的密钥。
@@ -263,6 +269,7 @@ mod tests {
             endpoint: "https://api.deepseek.com/v1".into(),
             models: vec!["deepseek-chat".into()],
             model_id: Some("deepseek-chat".into()),
+            plan: Some("payg".into()),
             context_window: Some(128_000),
             has_api_key: true,
         };
@@ -275,5 +282,6 @@ mod tests {
                 .expect("legacy settings must still deserialize");
         assert!(legacy.models.is_empty());
         assert_eq!(legacy.model_id.as_deref(), Some("deepseek-chat"));
+        assert!(legacy.plan.is_none(), "旧配置没有 plan → 按量");
     }
 }

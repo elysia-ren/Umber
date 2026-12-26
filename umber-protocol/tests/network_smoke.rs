@@ -465,12 +465,12 @@ fn real_transport_round_trips_https() {
         .get("https://api.deepseek.com/v1/models", &vec![])
         .expect("TLS 往返必须成功");
     match response {
-        umber_protocol::HttpResponse::Json { status, body } => {
+        umber_protocol::HttpResponse::Json { status, body, .. } => {
             println!("[smoke] GET /v1/models -> {status} (JSON)");
             assert!(status == 401 || status == 403, "无凭据应为认证错误");
             assert!(body.get("error").is_some() || body.get("message").is_some());
         }
-        umber_protocol::HttpResponse::Text { status, body } => {
+        umber_protocol::HttpResponse::Text { status, body, .. } => {
             // 真实世界：DeepSeek 无凭据时返回纯文本 "Authentication Fails (governor)"
             println!("[smoke] GET /v1/models -> {status} (text): {body}");
             assert!(status == 401 || status == 403, "无凭据应为认证错误");

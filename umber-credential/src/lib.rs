@@ -46,6 +46,14 @@ impl SecretString {
     }
 }
 
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // 释放前覆盖堆上的密钥字节，避免残留在已释放内存里
+        use zeroize::Zeroize;
+        self.0.zeroize();
+    }
+}
+
 impl fmt::Debug for SecretString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("***")

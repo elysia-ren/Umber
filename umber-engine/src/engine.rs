@@ -100,7 +100,8 @@ pub fn run_invocation(
             Err(err) => match decide(retry, attempts, &err, false) {
                 RetryDecision::Retry { wait } => {
                     attempts += 1;
-                    if !sleep_interruptible(cancel, wait) {
+                    first_event_seen = false;
+                    if !sleep_interruptible(cancel, retry_wait(wait, &started, timeouts)) {
                         return finish_cancelled(&mut emitter, &assembler, invocation_id);
                     }
                     continue 'outer;
@@ -204,7 +205,9 @@ pub fn run_invocation(
                     match decide(retry, attempts, &err, assembler.seen_content()) {
                         RetryDecision::Retry { wait } => {
                             attempts += 1;
-                            if !sleep_interruptible(cancel, wait) {
+                            // 新一次尝试重新计首 token 超时，而不是沿用上一次的 idle 阶段
+                            first_event_seen = false;
+                            if !sleep_interruptible(cancel, retry_wait(wait, &started, timeouts)) {
                                 return finish_cancelled(&mut emitter, &assembler, invocation_id);
                             }
                             continue 'outer; // 安全重放：重新打开事件源
@@ -221,6 +224,14 @@ pub fn run_invocation(
 
 fn total_expired(started: &Instant, timeouts: &TimeoutPolicy) -> bool {
     timeouts.total.is_some_and(|t| started.elapsed() >= t)
+}
+
+/// 重试等待不得超过 total 预算：Retry-After 可能远长于整个 Invocation 的上限。
+fn retry_wait(wait: Duration, started: &Instant, timeouts: &TimeoutPolicy) -> Duration {
+    match timeouts.total {
+        Some(total) => wait.min(total.saturating_sub(started.elapsed())),
+        None => wait,
+    }
 }
 
 fn clamp_to_total(started: &Instant, timeouts: &TimeoutPolicy, budget: Duration) -> Duration {

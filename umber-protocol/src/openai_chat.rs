@@ -31,11 +31,11 @@ use umber_engine::{CancelToken, ProviderStream, StreamAssembler};
 use umber_model::deployment::{Deployment, Endpoint, ProtocolKind};
 use umber_provider::{AdapterDescriptor, DiscoveredModel, ProviderAdapter};
 
-use crate::errors::{extract_code_message, map_status, refine};
+use crate::errors::{extract_code_message, map_status_with_retry, map_stream_error, refine};
 use crate::join_url;
 use crate::jsonh;
 use crate::sse::{is_done_marker, SseAssembler};
-use crate::transport::{Headers, HttpResponse, HttpTransport};
+use crate::transport::{retry_after_ms, Headers, HttpResponse, HttpTransport};
 use crate::worker::ChannelStream;
 
 pub struct OpenAiChatAdapter {
@@ -75,9 +75,14 @@ impl OpenAiChatAdapter {
         headers
     }
 
-    fn map_error(status: u16, body: &serde_json::Value) -> ModelError {
+    fn map_error(status: u16, body: &serde_json::Value, headers: &Headers) -> ModelError {
         let (code, message) = extract_code_message(body);
-        let base = map_status(status, code.clone(), message.clone());
+        let base = map_status_with_retry(
+            status,
+            code.clone(),
+            message.clone(),
+            retry_after_ms(headers),
+        );
         refine(base, code.as_deref(), &message)
     }
 }
@@ -102,7 +107,12 @@ impl ProviderAdapter for OpenAiChatAdapter {
             .transport
             .get(&url, &Self::headers(credentials, credential_ref))?
         {
-            HttpResponse::Json { status, body } if (200..300).contains(&status) => {
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } if (200..300).contains(&status) => {
+                let _ = headers;
                 let mut models = Vec::new();
                 if let Some(items) = jsonh::as_array(&body, "data") {
                     for item in items {
@@ -117,8 +127,21 @@ impl ProviderAdapter for OpenAiChatAdapter {
                 }
                 Ok(models)
             }
-            HttpResponse::Json { status, body } => Err(Self::map_error(status, &body)),
-            HttpResponse::Text { status, body } => Err(map_status(status, None, body)),
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } => Err(Self::map_error(status, &body, &headers)),
+            HttpResponse::Text {
+                status,
+                body,
+                headers,
+            } => Err(map_status_with_retry(
+                status,
+                None,
+                body,
+                retry_after_ms(&headers),
+            )),
             HttpResponse::Sse { .. } => Err(ModelError::InvalidRequest(ErrorDetail::new(
                 "discovery returned an event stream",
             ))),
@@ -143,24 +166,70 @@ impl ProviderAdapter for OpenAiChatAdapter {
             HttpResponse::Sse { lines } => {
                 let cancel = CancelToken::new();
                 let mut sse = SseAssembler::new();
-                let mut parser = ChatStreamParser::new();
+                let mut parser = ChatStreamParser::new(request.reasoning.exclude);
+                // 流 EOF 哨兵：冲刷最后一个未以空行结尾的 SSE 事件，并在
+                // 网关省略 [DONE] 时按已见 finish_reason 合成 Completed。
+                const EOF_SENTINEL: &str = "\u{0}umer-eof";
+                let mut eof_sent = false;
+                let mut lines = lines;
+                let chained = std::iter::from_fn(move || match lines.next() {
+                    Some(l) => Some(l),
+                    None => {
+                        if eof_sent {
+                            None
+                        } else {
+                            eof_sent = true;
+                            Some(Ok(EOF_SENTINEL.to_string()))
+                        }
+                    }
+                });
                 Ok(Box::new(ChannelStream::spawn(
                     cancel,
-                    lines,
+                    Box::new(chained),
                     move |line, out| {
+                        if line == EOF_SENTINEL {
+                            if let Some(event) = sse.finish() {
+                                if is_done_marker(&event) {
+                                    parser.finish(out);
+                                    return false;
+                                }
+                                if !parser.line(&event.data, out) {
+                                    return false;
+                                }
+                            }
+                            if parser.finish_reason.is_some() {
+                                parser.finish(out);
+                            }
+                            return false;
+                        }
                         if let Some(event) = sse.feed_line(line) {
                             if is_done_marker(&event) {
                                 parser.finish(out);
                                 return false;
                             }
-                            parser.line(&event.data, out);
+                            if !parser.line(&event.data, out) {
+                                return false;
+                            }
                         }
                         true
                     },
                 )))
             }
-            HttpResponse::Json { status, body } => Err(Self::map_error(status, &body)),
-            HttpResponse::Text { status, body } => Err(map_status(status, None, body)),
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } => Err(Self::map_error(status, &body, &headers)),
+            HttpResponse::Text {
+                status,
+                body,
+                headers,
+            } => Err(map_status_with_retry(
+                status,
+                None,
+                body,
+                retry_after_ms(&headers),
+            )),
         }
     }
 }
@@ -171,6 +240,7 @@ pub fn build_request_body(
     model_id: &str,
 ) -> Result<serde_json::Value, ModelError> {
     request.validate().map_err(invalid_request)?;
+    crate::reject_unsupported_media(request)?;
 
     let mut messages = Vec::new();
     for message in &request.messages {
@@ -216,14 +286,16 @@ pub fn build_request_body(
                         json!(text)
                     },
                 );
-                // DeepSeek 系：多轮工具调用要求回传 reasoning_content（§19.1 的 openai 形态）
-                if let Some(reasoning) = message.content.iter().find_map(|b| match b {
-                    ContentBlock::Reasoning(r) if !r.text.is_empty() => Some(r.text.clone()),
-                    _ => None,
-                }) {
-                    msg.insert("reasoning_content".into(), json!(reasoning));
-                }
+                // DeepSeek 系：多轮工具调用要求回传 reasoning_content（§19.1 的 openai 形态）。
+                // 只在带 tool_calls 的 assistant 消息上回传——普通文本轮次不需要，
+                // 也避免把非 DeepSeek 网关不认识的字段发给它们。
                 if !tool_calls.is_empty() {
+                    if let Some(reasoning) = message.content.iter().find_map(|b| match b {
+                        ContentBlock::Reasoning(r) if !r.text.is_empty() => Some(r.text.clone()),
+                        _ => None,
+                    }) {
+                        msg.insert("reasoning_content".into(), json!(reasoning));
+                    }
                     msg.insert("tool_calls".into(), json!(tool_calls));
                 }
                 messages.push(serde_json::Value::Object(msg));
@@ -391,12 +463,16 @@ struct ChatStreamParser {
     text_block: BlockId,
     reasoning_block: BlockId,
     tool_calls: BTreeMap<u64, CallId>,
-    finish: Option<StopReason>,
+    /// 缺 `index` 的工具调用片段按到达顺序分配槽位（避免全部撞到 0）。
+    next_auto_index: u64,
+    finish_reason: Option<StopReason>,
     usage: Option<Usage>,
+    /// `ReasoningConfig.exclude = true`：不返回推理内容（§21.1）。
+    exclude_reasoning: bool,
 }
 
 impl ChatStreamParser {
-    fn new() -> Self {
+    fn new(exclude_reasoning: bool) -> Self {
         Self {
             assembler: StreamAssembler::new(),
             text_open: false,
@@ -404,8 +480,10 @@ impl ChatStreamParser {
             text_block: BlockId::from("chat-text"),
             reasoning_block: BlockId::from("chat-reasoning"),
             tool_calls: BTreeMap::new(),
-            finish: None,
+            next_auto_index: 0,
+            finish_reason: None,
             usage: None,
+            exclude_reasoning,
         }
     }
 
@@ -414,10 +492,20 @@ impl ChatStreamParser {
         out.push(event);
     }
 
-    fn line(&mut self, data: &str, out: &mut Vec<ModelEvent>) {
+    /// 返回 false 表示流内出现错误、应停止读取。
+    fn line(&mut self, data: &str, out: &mut Vec<ModelEvent>) -> bool {
         let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
-            return; // 非 JSON 行忽略
+            return true; // 非 JSON 行忽略
         };
+
+        // 部分网关以 HTTP 200 返回 `{"error": {...}}` 事件
+        if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
+            let (code, message) = extract_code_message(&serde_json::json!({ "error": err }));
+            out.push(ModelEvent::Failed {
+                error: map_stream_error(code.as_deref(), message),
+            });
+            return false;
+        }
 
         if let Some(u) = chunk.get("usage").filter(|u| !u.is_null()) {
             let usage = Usage::new(
@@ -458,7 +546,7 @@ impl ChatStreamParser {
             }
 
             if let Some(reasoning) = jsonh::as_str(&delta, "reasoning_content") {
-                if !reasoning.is_empty() {
+                if !reasoning.is_empty() && !self.exclude_reasoning {
                     if !self.reasoning_open {
                         self.reasoning_open = true;
                         self.emit(
@@ -480,7 +568,24 @@ impl ChatStreamParser {
 
             if let Some(tool_calls) = jsonh::as_array(&delta, "tool_calls") {
                 for tc in tool_calls {
-                    let index = jsonh::as_u64(tc, "index").unwrap_or(0);
+                    let index = match jsonh::as_u64(tc, "index") {
+                        Some(i) => {
+                            self.next_auto_index = self.next_auto_index.max(i + 1);
+                            i
+                        }
+                        None => {
+                            // 缺 index 的网关：带 id/name 视为新调用，否则续接上一个
+                            let starts_new = jsonh::as_str(tc, "id").is_some()
+                                || jsonh::at_str(tc, &["function", "name"]).is_some();
+                            if starts_new || self.tool_calls.is_empty() {
+                                let i = self.next_auto_index;
+                                self.next_auto_index += 1;
+                                i
+                            } else {
+                                self.next_auto_index.saturating_sub(1)
+                            }
+                        }
+                    };
                     let call_id = match self.tool_calls.get(&index) {
                         Some(id) => id.clone(),
                         None => {
@@ -516,7 +621,7 @@ impl ChatStreamParser {
             }
 
             if let Some(finish) = jsonh::as_str(choice, "finish_reason") {
-                self.finish = Some(match finish {
+                self.finish_reason = Some(match finish {
                     "length" => StopReason::MaxTokens,
                     "tool_calls" | "function_call" => StopReason::ToolUse,
                     "content_filter" => StopReason::SafetyBlocked,
@@ -524,6 +629,7 @@ impl ChatStreamParser {
                 });
             }
         }
+        true
     }
 
     fn finish(&mut self, out: &mut Vec<ModelEvent>) {
@@ -551,7 +657,7 @@ impl ChatStreamParser {
             // Engine 直通时覆写为真实 invocation_id（Canonical 身份归 Runtime）
             invocation_id: umber_core::ids::InvocationId::from("engine-owned"),
             content: self.assembler.to_partial(None).content,
-            stop_reason: self.finish.unwrap_or(StopReason::EndTurn),
+            stop_reason: self.finish_reason.unwrap_or(StopReason::EndTurn),
             usage: self.usage.clone().unwrap_or_else(Usage::zero),
             provider_context: ProviderContext::default(),
         };

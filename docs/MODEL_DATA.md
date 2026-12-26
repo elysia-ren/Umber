@@ -34,11 +34,11 @@
 ## 二、一次真实构建的结果
 
 ```text
-models.dev    8939 条
-LiteLLM       3708 条
+models.dev   10842 条
+LiteLLM       5429 条
 OpenRouter     436 条（reference-only，不进随包数据）
 ────────────────────────
-合并输出      3615 个规范身份，1018 条检出字段冲突
+合并输出      4052 个规范身份，1221 条检出字段冲突
 ```
 
 上游数据每月都在变，具体数字会漂移；上面的数来自一次实际构建，只用来说明量级。
@@ -60,8 +60,8 @@ OpenRouter     436 条（reference-only，不进随包数据）
 回归测试钉住两条不变量：`canonical_id` 在 Catalog 内唯一；
 同一模型的多个 provider 归属都保留在 `deployments` 里且可按 provider 查询。
 
-举例：`glm-4.6` 合并了 35 条来源证据；`deepseek` 的归属表下有 9 个模型，
-智谱 15 个、阿里 55 个——同一个模型经不同 Gateway 暴露，仍然只算一个身份。
+举例：`glm-4.6` 合并了 35 条来源证据；`deepseek` 的归属表下有 12 个模型，
+智谱 19 个、阿里 52 个——同一个模型经不同 Gateway 暴露，仍然只算一个身份。
 
 ### 显示名择优
 
@@ -92,13 +92,13 @@ model-data licenses
 
 ## 四、两条必须记住的事实
 
-**1. 唯一提供"每模型思考强度档位"的上游是 OpenRouter，而它是 reference-only。**
-公开 API ≠ 允许再分发，因此它不进随包 Catalog。后果是可再分发数据里
-`supported_efforts` 为空，Runtime 如实报告 `unknown` 且**不做本地降级**
-（不猜）。要补齐这项能力，需要与 OpenRouter 确认数据条款，
-或走官方覆盖层人工核对。
+**1. 思考强度档位主要来自 models.dev 的 `reasoning_options[].values`。**
+`{"type":"effort","values":["low","high","max"]}` 这类条目会被解析为
+`supported_efforts`（本次构建 4052 个身份中有 1626 个带档位）；只有
+`{"type":"toggle"}` / `{"type":"budget_tokens"}` 的模型仍如实报告 `unknown`，
+Runtime **不做本地降级**（不猜）。OpenRouter 是 reference-only，不进随包数据。
 
-**2. 冲突是常态，不是异常。** 一次构建里 3615 个身份中有 1018 条存在字段级冲突，
+**2. 冲突是常态，不是异常。** 一次构建里 4052 个身份中有 1221 条存在字段级冲突，
 `RecordMeta::has_conflict` 会标出来，两种来源的值都保留在 `evidence` 里。
 契约要求"不偷偷把冲突抹掉"，实现遵循了这一点。
 
@@ -127,16 +127,15 @@ model-data licenses
 设置界面不显示"一个模型列表"就完事，而是把解析链露出来：
 
 ```text
-模型列表   DeepSeek Chat      [1M] [工具] [并行] [结构化]
+模型列表   DeepSeek Flash     [1M] [工具] [并行] [结构化]
            DeepSeek V4 Pro    [1M] [工具] [并行] [结构化]
-           deepseek-coder     [128K] [工具]
 
-模型知识   DeepSeek Chat
+模型知识   DeepSeek Flash
            能力   ToolCall·支持
-           价格   输入 $0.1400/M · 输出 $0.2800/M（仅供参考）
+           价格   输入 $0.1500/M · 输出 $0.6000/M（仅供参考）
            思考强度 未知（该服务未提供档位信息）
            上下文窗口 [留空使用自动探测值]
-           目录 128,000 · 生效 128,000      ← Evidence/Resolver 的输出
+           目录 1,000,000 · 生效 1,000,000      ← Evidence/Resolver 的输出
 ```
 
 三条界面纪律：
@@ -144,6 +143,11 @@ model-data licenses
 1. **推荐模型查表，不硬编码**：切厂商时向 Core 要该 provider 的模型
    （`Catalog::models_of_provider`），而不是读预置里的写死名单——
    预置里写死名单正是"界面显示一年前模型"的根因。
+   推荐列表只取该厂商**当前在售**的对话模型：`deployments` 表里按 provider
+   记录弃用与发布日期，已下线的部署（官方 `status: deprecated` / 已到期的
+   `deprecation_date`）和非文本模型不进推荐；日期用该厂商自己的记录，
+   按最新发布日期往前 6 个月截断（不按 family 折叠——厂商仍在售的旧版本
+   如 GLM-5.3 / GLM-5.3-Flash 与 GLM-5.4 同时在卖，下线与否以厂商自己的弃用标记为准）。
 2. **刷新走服务商 API**：`刷新模型列表` 调 Adapter 的 `discover_models`
    （GET /models）；无密钥时会明说"需先填写 API Key"，失败时显示原因，
    **不静默吞掉**。

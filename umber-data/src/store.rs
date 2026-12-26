@@ -74,9 +74,22 @@ pub struct StoredDeployment {
     pub endpoint: String,
     pub protocol: String,
     pub model_id: String,
+    /// 计费方式 id（`"payg"` / 套餐 id）。旧记录没有该字段 → 按量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// 保存时界面展示选中的模型（上下文覆盖挂在它上面）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
+    /// 保存批次时间（毫秒）：同一秒内多次保存时用于判定最新批次。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub saved_at_ms: u64,
     /// 关联的凭据引用（**不是** Key 本身，§32）。
     pub credential_ref: Option<String>,
     pub created_at_unix: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// 一条带版本的记录（规格 X.17：Catalog Version + Model Record Version）。
@@ -203,7 +216,6 @@ impl LocalDb {
             match table.get(&key) {
                 Some(existing) if existing.value == *profile => {
                     // 内容相同：不递增版本，不写入（避免无意义的重写）
-                    let _ = incoming_version;
                     continue;
                 }
                 Some(existing) => {
@@ -294,9 +306,21 @@ impl LocalDb {
     /// 装载一个已注册的 Registry（Bundled Catalog + 本地 profile）。
     pub fn load_registry(&self) -> Result<ModelRegistry, StoreError> {
         let mut registry = ModelRegistry::new();
-        for stored in self.profiles()? {
-            // 本地已裁决的 profile 重新注册：deployment 为 None 表示身份级知识
-            let _ = stored;
+        let stored = self.profiles()?;
+        // 用本地已裁决的 profile 拼一个临时 Catalog，让 deployment 注册时
+        // 能挂上能力/价格等知识（而不是退化成"全 Unknown"的最小 profile）。
+        let mut catalog = umber_model::Catalog {
+            format_version: 1,
+            generated_at_unix: 0,
+            sources: Vec::new(),
+            identities: Vec::new(),
+            entries: Vec::new(),
+            deployments: Vec::new(),
+        };
+        for item in &stored {
+            // 本地已裁决的 profile 重新登记：deployment 为 None 表示身份级知识
+            registry.insert_profile(item.value.clone());
+            catalog.entries.push(item.value.clone());
         }
         for deployment in self.deployments()? {
             let deployment_model = umber_model::deployment::Deployment {
@@ -312,7 +336,7 @@ impl LocalDb {
                 },
                 model_id: deployment.model_id.clone(),
             };
-            registry.register_deployment(deployment_model, None);
+            registry.register_deployment(deployment_model, Some(&catalog));
         }
         Ok(registry)
     }
@@ -489,6 +513,50 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 回归：load_registry 必须把本地已裁决的 profile 一起装进 Registry。
+    #[test]
+    fn load_registry_includes_stored_profiles() {
+        let dir = temp_dir("registry");
+        let db = LocalDb::open(&dir).unwrap();
+        db.upsert_profiles(&[profile("m", Some(64_000))], &[], 1)
+            .unwrap();
+        let registry = db.load_registry().unwrap();
+        let infos: Vec<&ModelProfile> = registry.infos().collect();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].identity.canonical_id, "m");
+        assert_eq!(infos[0].limits.context_window, Some(64_000));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_registry_attaches_stored_profile_to_deployment() {
+        let dir = temp_dir("registry-dep");
+        let db = LocalDb::open(&dir).unwrap();
+        db.upsert_profiles(&[profile("m", Some(64_000))], &[], 1)
+            .unwrap();
+        db.upsert_deployment(&StoredDeployment {
+            id: "p/m".into(),
+            provider: "p".into(),
+            endpoint: "https://x".into(),
+            protocol: "openai_chat".into(),
+            model_id: "m".into(),
+            plan: None,
+            selected_model: None,
+            saved_at_ms: 0,
+            credential_ref: None,
+            created_at_unix: 1,
+        })
+        .unwrap();
+        let registry = db.load_registry().unwrap();
+        let info = registry.info(&DeploymentId::from("p/m")).unwrap();
+        assert_eq!(
+            info.limits.context_window,
+            Some(64_000),
+            "deployment 应挂上本地已裁决的 profile 知识"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn corrupted_table_is_diagnosable_error() {
         let dir = temp_dir("corrupt");
@@ -542,6 +610,9 @@ mod tests {
             endpoint: "https://api.deepseek.com/v1".into(),
             protocol: "openai_chat".into(),
             model_id: "deepseek-chat".into(),
+            plan: None,
+            selected_model: None,
+            saved_at_ms: 0,
             credential_ref: Some("deepseek/api_key".into()),
             created_at_unix: 1,
         })
@@ -560,6 +631,8 @@ mod tests {
             status: CapabilityStatus::Supported,
             tested_at_unix: 10,
             runtime_major: 0,
+            endpoint_signature: None,
+            model_signature: None,
         })
         .unwrap();
         assert_eq!(db.probe_results().unwrap().len(), 1);
@@ -577,6 +650,9 @@ mod tests {
             endpoint: "https://x".into(),
             protocol: "openai_chat".into(),
             model_id: "m".into(),
+            plan: None,
+            selected_model: None,
+            saved_at_ms: 0,
             credential_ref: Some("p/api_key".into()),
             created_at_unix: 0,
         })

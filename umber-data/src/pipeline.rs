@@ -432,8 +432,9 @@ pub fn resolve_group(group: &[FieldCandidates]) -> (ModelProfile, bool) {
         .iter()
         .flat_map(|c| c.max_output_tokens.clone())
         .collect();
-    // 已废弃模型在上下文上通常也是旧的：标记冲突但不影响裁决；
-    // 但弃用状态本身必须带进 Catalog —— 推荐列表靠它把已下线的名字过滤掉。
+    // 已废弃模型在上下文上通常也是旧的：标记冲突但不影响裁决。
+    // 身份级 `deprecated` 是"任一来源已下线"的知识标记（中转下线不代表官方下线）；
+    // 推荐列表过滤用的是 deployments 表里的**部署级**弃用标记。
     // 多来源日期取**最新**的（ISO-8601 可直接字典序比较）。
     let release_date = group.iter().filter_map(|c| c.release_date.clone()).max();
 
@@ -507,7 +508,7 @@ pub fn build(
 ) -> BuildOutput {
     let mut allowed: Vec<RawModelRecord> = Vec::new();
     let mut reference_only = Vec::new();
-    let mut excluded = Vec::new();
+    let mut excluded_sources: Vec<SourceLicense> = Vec::new();
 
     for record in records {
         let source_name = record_source_name(&record.source);
@@ -523,17 +524,28 @@ pub fn build(
             LicenseDecision::ReferenceOnly { .. } => {
                 if let Some(license) = source_licenses.iter().find(|l| l.source == source_name) {
                     reference_only.push(license.clone());
+                    excluded_sources.push(license.clone());
+                } else {
+                    // 无许可声明的来源也要出现在 excluded_sources 里（不是静默丢弃）
+                    excluded_sources.push(SourceLicense {
+                        source: source_name,
+                        snapshot: String::new(),
+                        license: "unknown".into(),
+                        url: String::new(),
+                        retrieved_at_unix: generated_at_unix,
+                    });
                 }
-                excluded.push(record);
             }
         }
     }
     dedup_licenses(&mut reference_only);
+    dedup_licenses(&mut excluded_sources);
 
-    // provider → model 的归属表：身份合并后 provider 信息不丢，走这张表
-    let mut deployments: Vec<CatalogDeployment> = Vec::new();
-    let mut seen_deployments: std::collections::BTreeSet<(String, String)> =
-        std::collections::BTreeSet::new();
+    // provider → model 的归属表：身份合并后 provider 信息不丢，走这张表。
+    // 弃用与发布日期按**部署**聚合（同一 provider 的多条记录取并集 / 最新），
+    // 这样推荐列表能按厂商自己的记录判断哪些型号已下线、哪些是当前在售。
+    let mut deployment_map: std::collections::BTreeMap<(String, String), (bool, Option<String>)> =
+        std::collections::BTreeMap::new();
     for record in &allowed {
         let provider = record
             .provider_hint
@@ -542,14 +554,31 @@ pub fn build(
         let Some(provider) = provider else {
             continue;
         };
-        let model_id = record.bare_model_id().to_string();
-        if seen_deployments.insert((provider.to_lowercase(), model_id.clone())) {
-            deployments.push(CatalogDeployment {
-                provider: provider.to_lowercase(),
-                model_id,
-            });
+        let key = (provider.to_lowercase(), record.bare_model_id().to_string());
+        let slot = deployment_map.entry(key).or_insert((false, None));
+        slot.0 |= record.deprecated;
+        if let Some(date) = &record.release_date {
+            if slot
+                .1
+                .as_deref()
+                .map(|cur| date.as_str() > cur)
+                .unwrap_or(true)
+            {
+                slot.1 = Some(date.clone());
+            }
         }
     }
+    let deployments: Vec<CatalogDeployment> = deployment_map
+        .into_iter()
+        .map(
+            |((provider, model_id), (deprecated, release_date))| CatalogDeployment {
+                provider,
+                model_id,
+                deprecated,
+                release_date,
+            },
+        )
+        .collect();
 
     let candidates: Vec<FieldCandidates> = allowed.into_iter().map(|r| normalize(&r)).collect();
     let groups = group_by_identity(candidates);
@@ -557,7 +586,7 @@ pub fn build(
     let mut entries = Vec::new();
     let mut identities = Vec::new();
     let mut metas = Vec::new();
-    for (key, group) in groups {
+    for (_key, group) in groups {
         let (profile, has_conflict) = resolve_group(&group);
         let sources: Vec<String> = profile
             .evidence
@@ -574,7 +603,6 @@ pub fn build(
             has_conflict,
         });
         identities.push(profile.identity.clone());
-        let _ = key;
         entries.push(profile);
     }
 
@@ -605,8 +633,8 @@ pub fn build(
         },
         records: metas,
         // 不可再分发的来源记录在 reference_only_sources；
-        // excluded_sources 保留"有多少来源被排除"的事实（不是静默丢弃）
-        excluded_sources: reference_only.clone(),
+        // excluded_sources 保留"有多少来源被排除"的事实（含无许可声明的来源）
+        excluded_sources,
         reference_only_sources: reference_only,
     }
 }

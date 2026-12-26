@@ -163,16 +163,27 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex(text: &str) -> Result<Vec<u8>, CredentialError> {
-    if text.len() % 2 != 0 {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return Err(CredentialError::Backend("odd hex length".into()));
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&text[i..i + 2], 16)
-                .map_err(|_| CredentialError::Backend("invalid hex".into()))
-        })
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Ok((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
         .collect()
+}
+
+/// 单字节十六进制数字。按字节判断而不是按字符切片——
+/// 损坏文件里的非 ASCII 字符不能让解码 panic。
+fn hex_nibble(byte: u8) -> Result<u8, CredentialError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(CredentialError::Backend("invalid hex".into())),
+    }
 }
 
 impl CredentialStore for EncryptedFileStore {
@@ -273,6 +284,28 @@ mod tests {
             "明文绝不能出现在磁盘文件里"
         );
         assert!(data.contains("ciphertext"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：损坏文件里的非 ASCII 字符必须报错，而不是按字节切片 panic。
+    #[test]
+    fn non_ascii_corruption_is_an_error_not_a_panic() {
+        let dir = temp_dir("nonascii");
+        {
+            let store = EncryptedFileStore::open(&dir).unwrap();
+            store
+                .set(&CredentialRef::from("k"), SecretString::new("v"))
+                .unwrap();
+        }
+        let path = dir.join(DATA_FILE);
+        let mut records: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        records["k"]["nonce"] = serde_json::json!("中文");
+        fs::write(&path, records.to_string()).unwrap();
+        assert!(
+            EncryptedFileStore::open(&dir).is_err(),
+            "损坏的 nonce 必须报错"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

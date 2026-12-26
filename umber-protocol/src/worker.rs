@@ -57,7 +57,12 @@ impl ChannelStream {
                                 return;
                             }
                         }
-                        Err(_) => return, // 读失败 → EOF 语义，Engine 合成 Failed
+                        Err(error) => {
+                            // 读失败必须把具体错误交给 Engine（而不是静默 EOF）：
+                            // 否则超时/网络错误会被合成成不可重试的 ProviderError。
+                            let _ = send_aware(&tx, ModelEvent::Failed { error }, &cancel);
+                            return;
+                        }
                     }
                 }
             });
@@ -96,5 +101,41 @@ impl ProviderStream for ChannelStream {
             }),
             Err(RecvTimeoutError::Disconnected) => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn read_error_is_forwarded_as_failed_event() {
+        let lines: Vec<Result<String, ModelError>> = vec![
+            Ok("data: {\"ok\":1}".to_string()),
+            Err(ModelError::Timeout {
+                kind: TimeoutKind::Idle,
+                detail: ErrorDetail::new("read timed out"),
+            }),
+        ];
+        let mut stream = ChannelStream::spawn(
+            CancelToken::new(),
+            Box::new(lines.into_iter()),
+            |_line, _out| true,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let first = stream.next_event(deadline).unwrap().unwrap();
+        assert!(matches!(first, ModelEvent::Failed { .. }));
+    }
+
+    #[test]
+    fn clean_eof_yields_none() {
+        let mut stream = ChannelStream::spawn(
+            CancelToken::new(),
+            Box::new(std::iter::empty()),
+            |_line, _out| true,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(stream.next_event(deadline).unwrap().is_none());
     }
 }

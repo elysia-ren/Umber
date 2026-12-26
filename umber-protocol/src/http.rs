@@ -221,10 +221,34 @@ fn map_transport(t: &ureq::Transport) -> ModelError {
     }
 }
 
+/// 读错误分类：读超时归 Timeout（可重试且语义正确），其余归 NetworkError。
+fn map_read_error(context: &str, e: &std::io::Error) -> ModelError {
+    let message = format!("{context}: {e}");
+    match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => ModelError::Timeout {
+            kind: TimeoutKind::Idle, // Engine 按阶段重标（§31.1）
+            detail: ErrorDetail::new(message),
+        },
+        _ => ModelError::NetworkError(ErrorDetail::new(message)),
+    }
+}
+
 /// 响应体内容。
 enum BodyContent {
     Json(serde_json::Value),
     Text(String),
+}
+
+fn collect_headers(response: &Response) -> Headers {
+    response
+        .headers_names()
+        .into_iter()
+        .filter_map(|name| {
+            response
+                .header(&name)
+                .map(|value| (name.clone(), value.to_string()))
+        })
+        .collect()
 }
 
 /// 读完整响应体。
@@ -233,21 +257,31 @@ enum BodyContent {
 /// DeepSeek 无凭据时返回纯文本 `Authentication Fails (governor)`。
 /// 因此非 JSON 体必须原样保留为 `Text`，由协议层统一走
 /// `map_status(status, None, body)`，而不是在传输层报错。
-fn read_body(response: Response) -> Result<(u16, BodyContent), ModelError> {
+fn read_body(response: Response) -> Result<(u16, BodyContent, Headers), ModelError> {
     let status = response.status();
+    let headers = collect_headers(&response);
     let text = response
         .into_string()
-        .map_err(|e| ModelError::NetworkError(ErrorDetail::new(format!("read body: {e}"))))?;
-    match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(json) => Ok((status, BodyContent::Json(json))),
-        Err(_) => Ok((status, BodyContent::Text(text))),
-    }
+        .map_err(|e| map_read_error("read body", &e))?;
+    let content = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(json) => BodyContent::Json(json),
+        Err(_) => BodyContent::Text(text),
+    };
+    Ok((status, content, headers))
 }
 
-fn into_response(status: u16, content: BodyContent) -> HttpResponse {
+fn into_response(status: u16, content: BodyContent, headers: Headers) -> HttpResponse {
     match content {
-        BodyContent::Json(body) => HttpResponse::Json { status, body },
-        BodyContent::Text(body) => HttpResponse::Text { status, body },
+        BodyContent::Json(body) => HttpResponse::Json {
+            status,
+            body,
+            headers,
+        },
+        BodyContent::Text(body) => HttpResponse::Text {
+            status,
+            body,
+            headers,
+        },
     }
 }
 
@@ -261,17 +295,15 @@ impl HttpTransport for RealHttpTransport {
         let response = self.send("POST", url, headers, Some(body))?;
         let status = response.status();
         if !(200..300).contains(&status) {
-            let (status, content) = read_body(response)?;
-            return Ok(into_response(status, content));
+            let (status, content, headers) = read_body(response)?;
+            return Ok(into_response(status, content, headers));
         }
         // SSE：按行拉取。每次 socket 读受 agent 的读超时保护，
         // 取消由 Engine 的拉取分片 + worker 的取消检查保证（§31）。
         let reader = BufReader::new(response.into_reader());
         let lines = reader.lines().map(|line| match line {
             Ok(l) => Ok(l),
-            Err(e) => Err(ModelError::NetworkError(ErrorDetail::new(format!(
-                "stream read failed: {e}"
-            )))),
+            Err(e) => Err(map_read_error("stream read failed", &e)),
         });
         Ok(HttpResponse::Sse {
             lines: Box::new(lines),
@@ -280,8 +312,8 @@ impl HttpTransport for RealHttpTransport {
 
     fn get(&self, url: &str, headers: &Headers) -> Result<HttpResponse, ModelError> {
         let response = self.send("GET", url, headers, None)?;
-        let (status, content) = read_body(response)?;
-        Ok(into_response(status, content))
+        let (status, content, headers) = read_body(response)?;
+        Ok(into_response(status, content, headers))
     }
 }
 
@@ -360,6 +392,14 @@ mod tests {
         };
         let err = map_transport(&t);
         assert!(matches!(err, ModelError::NetworkError(_)));
+        assert!(err.retryable());
+    }
+
+    #[test]
+    fn read_timeout_maps_to_timeout_not_network_error() {
+        let e = std::io::Error::new(std::io::ErrorKind::TimedOut, "read timed out");
+        let err = map_read_error("stream read failed", &e);
+        assert!(matches!(err, ModelError::Timeout { .. }));
         assert!(err.retryable());
     }
 }

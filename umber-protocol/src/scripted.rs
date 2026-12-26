@@ -75,7 +75,30 @@ impl ScriptedTransport {
     }
 
     pub fn enqueue_json(&self, status: u16, body: serde_json::Value) -> &Self {
-        self.enqueue(HttpResponse::Json { status, body })
+        self.enqueue_json_with_headers(status, body, Vec::new())
+    }
+
+    /// 便捷：带响应头的 JSON 响应（用于 `Retry-After` 等）。
+    pub fn enqueue_json_with_headers(
+        &self,
+        status: u16,
+        body: serde_json::Value,
+        headers: Headers,
+    ) -> &Self {
+        self.enqueue(HttpResponse::Json {
+            status,
+            body,
+            headers,
+        })
+    }
+
+    /// 便捷：非 JSON 文本响应（如纯文本错误体）。
+    pub fn enqueue_text(&self, status: u16, body: &str, headers: Headers) -> &Self {
+        self.enqueue(HttpResponse::Text {
+            status,
+            body: body.to_string(),
+            headers,
+        })
     }
 
     /// 收到的请求记录（body 已脱敏）。

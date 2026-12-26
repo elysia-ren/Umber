@@ -21,7 +21,9 @@ use umber_core::error::{ErrorDetail, ModelError};
 use umber_core::event::ModelEvent;
 use umber_core::ids::{BlockId, CallId};
 use umber_core::message::Role;
-use umber_core::request::{GenerateRequest, ReasoningEffort, ResponseFormat, ToolChoice};
+use umber_core::request::{
+    CacheMode, GenerateRequest, ReasoningEffort, ResponseFormat, ToolChoice,
+};
 use umber_core::response::{GenerateResponse, ProviderContext, StopReason};
 use umber_core::usage::Usage;
 use umber_credential::{CredentialRef, CredentialStore};
@@ -29,11 +31,11 @@ use umber_engine::{CancelToken, ProviderStream, StreamAssembler};
 use umber_model::deployment::{Deployment, Endpoint, ProtocolKind};
 use umber_provider::{AdapterDescriptor, DiscoveredModel, ProviderAdapter};
 
-use crate::errors::{extract_code_message, map_status, refine};
+use crate::errors::{extract_code_message, map_status_with_retry, map_stream_error, refine};
 use crate::join_url;
 use crate::jsonh;
 use crate::sse::SseAssembler;
-use crate::transport::{Headers, HttpResponse, HttpTransport};
+use crate::transport::{retry_after_ms, Headers, HttpResponse, HttpTransport};
 use crate::worker::ChannelStream;
 
 pub struct AnthropicAdapter {
@@ -42,12 +44,7 @@ pub struct AnthropicAdapter {
 
 /// 统一推理档位 → budget_tokens 映射（总案 §21.1）。
 pub fn effort_to_budget(effort: ReasoningEffort) -> u32 {
-    match effort {
-        ReasoningEffort::Minimal => 1024,
-        ReasoningEffort::Low => 2048,
-        ReasoningEffort::Medium => 8192,
-        ReasoningEffort::High => 24576,
-    }
+    umber_model::effort::anthropic_budget_tokens(effort)
 }
 
 impl AnthropicAdapter {
@@ -88,15 +85,21 @@ impl AnthropicAdapter {
         headers
     }
 
-    fn map_error(status: u16, body: &serde_json::Value) -> ModelError {
+    fn map_error(status: u16, body: &serde_json::Value, headers: &Headers) -> ModelError {
         let (code, message) = extract_code_message(body);
         let base = if status == 529 {
             ModelError::Overloaded(ErrorDetail {
                 provider_code: code.clone(),
+                provider_message: Some(message.clone()),
                 ..ErrorDetail::new(message.clone())
             })
         } else {
-            map_status(status, code.clone(), message.clone())
+            map_status_with_retry(
+                status,
+                code.clone(),
+                message.clone(),
+                retry_after_ms(headers),
+            )
         };
         refine(base, code.as_deref(), &message)
     }
@@ -122,7 +125,12 @@ impl ProviderAdapter for AnthropicAdapter {
             .transport
             .get(&url, &Self::headers(credentials, credential_ref))?
         {
-            HttpResponse::Json { status, body } if (200..300).contains(&status) => {
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } if (200..300).contains(&status) => {
+                let _ = headers;
                 let mut models = Vec::new();
                 if let Some(items) = jsonh::as_array(&body, "data") {
                     for item in items {
@@ -137,8 +145,21 @@ impl ProviderAdapter for AnthropicAdapter {
                 }
                 Ok(models)
             }
-            HttpResponse::Json { status, body } => Err(Self::map_error(status, &body)),
-            HttpResponse::Text { status, body } => Err(map_status(status, None, body)),
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } => Err(Self::map_error(status, &body, &headers)),
+            HttpResponse::Text {
+                status,
+                body,
+                headers,
+            } => Err(map_status_with_retry(
+                status,
+                None,
+                body,
+                retry_after_ms(&headers),
+            )),
             HttpResponse::Sse { .. } => Err(ModelError::InvalidRequest(ErrorDetail::new(
                 "discovery returned an event stream",
             ))),
@@ -163,18 +184,54 @@ impl ProviderAdapter for AnthropicAdapter {
             HttpResponse::Sse { lines } => {
                 let cancel = CancelToken::new();
                 let mut sse = SseAssembler::new();
-                let mut parser = AnthropicStreamParser::new();
+                let mut parser = AnthropicStreamParser::new(request.reasoning.exclude);
+                // 流 EOF 哨兵：冲刷最后一个未以空行结尾的 SSE 事件
+                const EOF_SENTINEL: &str = "\u{0}umer-eof";
+                let mut eof_sent = false;
+                let mut lines = lines;
+                let chained = std::iter::from_fn(move || match lines.next() {
+                    Some(l) => Some(l),
+                    None => {
+                        if eof_sent {
+                            None
+                        } else {
+                            eof_sent = true;
+                            Some(Ok(EOF_SENTINEL.to_string()))
+                        }
+                    }
+                });
                 Ok(Box::new(ChannelStream::spawn(
                     cancel,
-                    lines,
-                    move |line, out| match sse.feed_line(line) {
-                        Some(event) => parser.line(event.name.as_deref(), &event.data, out),
-                        None => true,
+                    Box::new(chained),
+                    move |line, out| {
+                        if line == EOF_SENTINEL {
+                            return match sse.finish() {
+                                Some(event) => parser.line(event.name.as_deref(), &event.data, out),
+                                None => false,
+                            };
+                        }
+                        match sse.feed_line(line) {
+                            Some(event) => parser.line(event.name.as_deref(), &event.data, out),
+                            None => true,
+                        }
                     },
                 )))
             }
-            HttpResponse::Json { status, body } => Err(Self::map_error(status, &body)),
-            HttpResponse::Text { status, body } => Err(map_status(status, None, body)),
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } => Err(Self::map_error(status, &body, &headers)),
+            HttpResponse::Text {
+                status,
+                body,
+                headers,
+            } => Err(map_status_with_retry(
+                status,
+                None,
+                body,
+                retry_after_ms(&headers),
+            )),
         }
     }
 }
@@ -187,9 +244,12 @@ pub fn build_request_body(
     request
         .validate()
         .map_err(|e| ModelError::InvalidRequest(ErrorDetail::new(e.to_string())))?;
+    crate::reject_unsupported_media(request)?;
 
     let mut system_parts: Vec<String> = Vec::new();
     let mut messages: Vec<serde_json::Value> = Vec::new();
+    // 只有 Manual 模式才发送显式缓存断点；Auto 交给 Provider 自动缓存（§20）
+    let manual_cache = request.caching.mode == CacheMode::Manual;
 
     for message in &request.messages {
         match message.role {
@@ -197,12 +257,8 @@ pub fn build_request_body(
                 for b in &message.content {
                     if let ContentBlock::Text(t) = b {
                         // 块级缓存断点：System 部分是最佳缓存前缀（总案 §20）
-                        let mut block = json!({"type": "text", "text": t.text});
-                        if let Some(umber_core::content::CacheControl::Ephemeral) = t.cache_control
-                        {
-                            block["cache_control"] = json!({"type": "ephemeral"});
-                        }
-                        system_parts.push(serde_json::to_string(&block).unwrap());
+                        system_parts
+                            .push(serde_json::to_string(&text_block(t, manual_cache)).unwrap());
                     }
                 }
             }
@@ -211,11 +267,9 @@ pub fn build_request_body(
                 let mut content: Vec<serde_json::Value> = Vec::new();
                 for b in &message.content {
                     match b {
-                        ContentBlock::Text(t) => {
-                            content.push(json!({"type": "text", "text": t.text}))
-                        }
+                        ContentBlock::Text(t) => content.push(text_block(t, manual_cache)),
                         ContentBlock::Image(i) => {
-                            content.push(image_block(i));
+                            content.push(image_block(i, manual_cache));
                         }
                         ContentBlock::ToolResult(r) => {
                             let inner: Vec<serde_json::Value> = r
@@ -243,9 +297,7 @@ pub fn build_request_body(
                 let mut content: Vec<serde_json::Value> = Vec::new();
                 for b in &message.content {
                     match b {
-                        ContentBlock::Text(t) => {
-                            content.push(json!({"type": "text", "text": t.text}))
-                        }
+                        ContentBlock::Text(t) => content.push(text_block(t, manual_cache)),
                         // thinking + signature 必须原样回传，否则多轮工具调用被拒（§19.1）
                         ContentBlock::Reasoning(r) => {
                             if !r.text.is_empty() {
@@ -263,9 +315,10 @@ pub fn build_request_body(
                             }
                         }
                         ContentBlock::ToolCall(c) => {
+                            // Anthropic 要求 input 是对象；解析失败回退 `{}`（与 Gemini 一致）
                             let arguments: serde_json::Value =
                                 serde_json::from_str(&c.arguments_json)
-                                    .unwrap_or(serde_json::Value::Null);
+                                    .unwrap_or_else(|_| json!({}));
                             content.push(json!({
                                 "type": "tool_use",
                                 "id": c.call_id.as_ref(),
@@ -285,10 +338,21 @@ pub fn build_request_body(
 
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(model_id));
-    body.insert(
-        "max_tokens".into(),
-        json!(request.generation.max_output_tokens.unwrap_or(4096)),
-    );
+    // Anthropic 要求 max_tokens > thinking.budget_tokens：
+    // 未显式指定时自动抬高；显式指定但不超过预算时返回 InvalidRequest。
+    let thinking_budget = (request.reasoning.effort != ReasoningEffort::Medium)
+        .then(|| effort_to_budget(request.reasoning.effort));
+    let max_tokens = match (request.generation.max_output_tokens, thinking_budget) {
+        (Some(m), Some(b)) if m <= b => {
+            return Err(ModelError::InvalidRequest(ErrorDetail::new(format!(
+                "max_output_tokens ({m}) must be greater than thinking budget ({b})"
+            ))));
+        }
+        (Some(m), _) => m,
+        (None, Some(b)) => 4096.max(b + 1024),
+        (None, None) => 4096,
+    };
+    body.insert("max_tokens".into(), json!(max_tokens));
     if !system_parts.is_empty() {
         let blocks: Vec<serde_json::Value> = system_parts
             .iter()
@@ -297,7 +361,9 @@ pub fn build_request_body(
         body.insert("system".into(), json!(blocks));
     }
     body.insert("messages".into(), json!(messages));
-    if !request.tools.is_empty() {
+    // Anthropic 没有 `tool_choice: none`：要真正禁止调工具，只能不发 tools
+    // （只发 tools 而不发 tool_choice 时模型仍可自由调用）。
+    if !request.tools.is_empty() && request.tool_choice != ToolChoice::None {
         body.insert(
             "tools".into(),
             json!(request
@@ -312,8 +378,7 @@ pub fn build_request_body(
         );
     }
     match &request.tool_choice {
-        ToolChoice::Auto => {}
-        ToolChoice::None => {} // Anthropic 无 none；不发 tool_choice
+        ToolChoice::Auto | ToolChoice::None => {}
         ToolChoice::Required => {
             body.insert("tool_choice".into(), json!({"type": "any"}));
         }
@@ -321,21 +386,24 @@ pub fn build_request_body(
             body.insert("tool_choice".into(), json!({"type": "tool", "name": name}));
         }
     }
-    if request.reasoning.effort != ReasoningEffort::Medium {
+    if let Some(budget) = thinking_budget {
         body.insert(
             "thinking".into(),
             json!({
                 "type": "enabled",
-                "budget_tokens": effort_to_budget(request.reasoning.effort)
+                "budget_tokens": budget
             }),
         );
     }
     let g = &request.generation;
-    if let Some(v) = g.temperature {
-        body.insert("temperature".into(), json!(v));
-    }
-    if let Some(v) = g.top_p {
-        body.insert("top_p".into(), json!(v));
+    // Anthropic 扩展思考与 temperature / top_p 不兼容：开启 thinking 时省略
+    if thinking_budget.is_none() {
+        if let Some(v) = g.temperature {
+            body.insert("temperature".into(), json!(v));
+        }
+        if let Some(v) = g.top_p {
+            body.insert("top_p".into(), json!(v));
+        }
     }
     if !g.stop_sequences.is_empty() {
         body.insert("stop_sequences".into(), json!(g.stop_sequences));
@@ -354,15 +422,31 @@ pub fn build_request_body(
     Ok(serde_json::Value::Object(body))
 }
 
-fn image_block(i: &umber_core::content::ImageBlock) -> serde_json::Value {
-    match &i.source {
+fn text_block(t: &umber_core::content::TextBlock, manual_cache: bool) -> serde_json::Value {
+    let mut block = json!({"type": "text", "text": t.text});
+    if manual_cache {
+        if let Some(umber_core::content::CacheControl::Ephemeral) = t.cache_control {
+            block["cache_control"] = json!({"type": "ephemeral"});
+        }
+    }
+    block
+}
+
+fn image_block(i: &umber_core::content::ImageBlock, manual_cache: bool) -> serde_json::Value {
+    let mut block = match &i.source {
         umber_core::content::MediaSource::Url { url } => {
             json!({"type": "image", "source": {"type": "url", "url": url}})
         }
         umber_core::content::MediaSource::Base64 { media_type, data } => {
             json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
         }
+    };
+    if manual_cache {
+        if let Some(umber_core::content::CacheControl::Ephemeral) = i.cache_control {
+            block["cache_control"] = json!({"type": "ephemeral"});
+        }
     }
+    block
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -380,10 +464,12 @@ struct AnthropicStreamParser {
     input_tokens: u64,
     output_tokens: u64,
     finish: Option<StopReason>,
+    /// `ReasoningConfig.exclude = true`：不返回推理内容（§21.1）。
+    exclude_reasoning: bool,
 }
 
 impl AnthropicStreamParser {
-    fn new() -> Self {
+    fn new(exclude_reasoning: bool) -> Self {
         Self {
             assembler: StreamAssembler::new(),
             blocks: BTreeMap::new(),
@@ -391,6 +477,7 @@ impl AnthropicStreamParser {
             input_tokens: 0,
             output_tokens: 0,
             finish: None,
+            exclude_reasoning,
         }
     }
 
@@ -425,7 +512,9 @@ impl AnthropicStreamParser {
                     "thinking" => {
                         self.blocks
                             .insert(index, (BlockKind::Reasoning, block_id.clone(), None));
-                        self.emit(out, ModelEvent::ReasoningStarted { block_id });
+                        if !self.exclude_reasoning {
+                            self.emit(out, ModelEvent::ReasoningStarted { block_id });
+                        }
                     }
                     "tool_use" => {
                         let call_id = jsonh::at_str(&event_value, &["content_block", "id"])
@@ -464,22 +553,27 @@ impl AnthropicStreamParser {
                         }
                     }
                     "thinking_delta" => {
-                        if let Some(t) = jsonh::at_str(&event_value, &["delta", "thinking"]) {
-                            self.emit(
-                                out,
-                                ModelEvent::ReasoningDelta {
-                                    block_id: Self::block_id(index),
-                                    delta: t.to_string(),
-                                },
-                            );
+                        if !self.exclude_reasoning {
+                            if let Some(t) = jsonh::at_str(&event_value, &["delta", "thinking"]) {
+                                self.emit(
+                                    out,
+                                    ModelEvent::ReasoningDelta {
+                                        block_id: Self::block_id(index),
+                                        delta: t.to_string(),
+                                    },
+                                );
+                            }
                         }
                     }
                     "signature_delta" => {
-                        if let Some(sig) = jsonh::at_str(&event_value, &["delta", "signature"]) {
-                            self.signatures
-                                .entry(index)
-                                .and_modify(|s| s.push_str(sig))
-                                .or_insert_with(|| sig.to_string());
+                        if !self.exclude_reasoning {
+                            if let Some(sig) = jsonh::at_str(&event_value, &["delta", "signature"])
+                            {
+                                self.signatures
+                                    .entry(index)
+                                    .and_modify(|s| s.push_str(sig))
+                                    .or_insert_with(|| sig.to_string());
+                            }
                         }
                     }
                     "input_json_delta" => {
@@ -507,12 +601,14 @@ impl AnthropicStreamParser {
                         self.emit(out, ModelEvent::TextEnded { block_id });
                     }
                     Some((BlockKind::Reasoning, _)) => {
-                        // thinking + signature 组装为 opaque 载荷（§19.1）
-                        if let Some(sig) = self.signatures.get(&index) {
-                            self.assembler
-                                .attach_reasoning_payload(&block_id, json!({"signature": sig}));
+                        if !self.exclude_reasoning {
+                            // thinking + signature 组装为 opaque 载荷（§19.1）
+                            if let Some(sig) = self.signatures.get(&index) {
+                                self.assembler
+                                    .attach_reasoning_payload(&block_id, json!({"signature": sig}));
+                            }
+                            self.emit(out, ModelEvent::ReasoningEnded { block_id });
                         }
-                        self.emit(out, ModelEvent::ReasoningEnded { block_id });
                     }
                     Some((BlockKind::ToolCall, Some(call_id))) => {
                         self.emit(out, ModelEvent::ToolCallFinished { call_id });
@@ -554,12 +650,9 @@ impl AnthropicStreamParser {
             }
             "error" => {
                 let (code, message) = extract_code_message(&event_value);
-                let err = refine(
-                    map_status(500, code.clone(), message.clone()),
-                    code.as_deref(),
-                    &message,
-                );
-                out.push(ModelEvent::Failed { error: err });
+                out.push(ModelEvent::Failed {
+                    error: map_stream_error(code.as_deref(), message),
+                });
                 return false;
             }
             _ => {} // ping 等

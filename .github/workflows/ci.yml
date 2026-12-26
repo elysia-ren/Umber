@@ -27,3 +27,24 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  msrv:
+    # 验证 Cargo.toml 声明的 rust-version 真的能编译（依赖图当前要求 1.88）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - run: cargo check --workspace --all-targets
+
+  demo-selftest:
+    # 参考实现（settings-demo）的 release 构建 + 隔离存储自检
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - run: cargo build -p umber-ui-egui --bin settings-demo --release
+      - run: ./target/release/settings-demo --selftest

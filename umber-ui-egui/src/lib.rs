@@ -37,7 +37,7 @@ impl Default for SettingsWindowParams {
     fn default() -> Self {
         Self {
             title: "Universal Model Runtime".into(),
-            theme: ThemeMode::Light,
+            theme: ThemeMode::Dark,
             language: "zh-CN",
             scale: 1.0,
             density: Density::Cozy,

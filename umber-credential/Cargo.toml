@@ -8,3 +8,4 @@ description = "CredentialStore abstraction, in-memory test store, redaction help
 
 [dependencies]
 serde_json = { workspace = true }
+zeroize = "1"

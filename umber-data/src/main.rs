@@ -147,7 +147,8 @@ fn main() -> ExitCode {
                 }
             }
 
-            let out = build(all, &source_licenses(now_unix()), now_unix());
+            let now = now_unix();
+            let out = build(all, &source_licenses(now), now);
             let json =
                 serde_json::to_string_pretty(&out).expect("BuildOutput serialization cannot fail");
             if let Err(e) = std::fs::write(&output, json) {
@@ -269,9 +270,16 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let _ = db.set_record_meta(&out.records);
-            let _ =
-                db.set_catalog_version(out.catalog.format_version, out.catalog.generated_at_unix);
+            if let Err(e) = db.set_record_meta(&out.records) {
+                eprintln!("error: cannot write record meta: {e}");
+                return ExitCode::FAILURE;
+            }
+            if let Err(e) =
+                db.set_catalog_version(out.catalog.format_version, out.catalog.generated_at_unix)
+            {
+                eprintln!("error: cannot write catalog version: {e}");
+                return ExitCode::FAILURE;
+            }
             println!("[store] {dir}: 写入 {changed} 条变化记录（未变化的不重写，逐记录版本自增）");
             ExitCode::SUCCESS
         }

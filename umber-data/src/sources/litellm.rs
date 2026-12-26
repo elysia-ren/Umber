@@ -54,12 +54,64 @@ impl LitellmAdapter {
             Some(_) => false,
         }
     }
+
+    /// LiteLLM 条目至少带一个 LiteLLM 专有字段；models.dev 的 provider 对象
+    /// 只有 `id`/`name`/`models`，据此区分两种形状。
+    fn looks_like_entry(entry: &Value) -> bool {
+        if !entry.is_object() {
+            return false;
+        }
+        [
+            "litellm_provider",
+            "mode",
+            "max_input_tokens",
+            "max_output_tokens",
+            "max_tokens",
+            "input_cost_per_token",
+            "output_cost_per_token",
+            "supports_function_calling",
+            "supports_vision",
+            "supports_reasoning",
+            "alias_of",
+        ]
+        .iter()
+        .any(|key| entry.get(*key).is_some())
+    }
 }
 
 impl Default for LitellmAdapter {
     fn default() -> Self {
         Self::new("main")
     }
+}
+
+/// `deprecation_date` 是"从这一天起弃用"（LiteLLM 字段说明如此）：
+/// 只有日期已到才算弃用；未来日期是已排期的下线，型号当前仍在售。
+fn deprecation_reached(date: &str, now_unix: u64) -> bool {
+    let Some(days) = days_from_civil(date) else {
+        return false;
+    };
+    days <= (now_unix / 86_400) as i64
+}
+
+/// `YYYY-MM-DD` → 自 1970-01-01 起的天数（Howard Hinnant 的 civil 算法）。
+fn days_from_civil(date: &str) -> Option<i64> {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i64 = date.get(0..4)?.parse().ok()?;
+    let month: i64 = date.get(5..7)?.parse().ok()?;
+    let day: i64 = date.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
 
 impl SourceAdapter for LitellmAdapter {
@@ -81,6 +133,10 @@ impl SourceAdapter for LitellmAdapter {
 
         let mut records = Vec::new();
         for (key, entry) in entries {
+            // 形状校验：models.dev 等其它来源的顶层也是对象，不能误判成 LiteLLM
+            if !Self::looks_like_entry(entry) {
+                continue;
+            }
             let mode = entry.get("mode").and_then(|m| m.as_str());
             if !Self::is_chat_mode(mode) {
                 continue;
@@ -91,21 +147,20 @@ impl SourceAdapter for LitellmAdapter {
                 .and_then(|p| p.as_str())
                 .map(str::to_string)
                 .or_else(|| key.split_once('/').map(|(p, _)| p.to_string()));
-            record.organization = record.provider_hint.clone();
+            // provider_hint 是托管方/网关（azure、bedrock、novita），不是模型归属组织
+            record.organization = None;
             record.source_url = entry
                 .get("source")
                 .and_then(|s| s.as_str())
                 .map(str::to_string);
             record.deprecated = entry
                 .get("deprecation_date")
-                .map(|d| !d.is_null())
+                .and_then(|d| d.as_str())
+                .map(|d| deprecation_reached(d, self.retrieved_at_unix))
                 .unwrap_or(false);
 
-            // 优先级：max_input_tokens（真输入上限）> max_tokens（部分条目只有它）
-            record.context_window = entry
-                .get("max_input_tokens")
-                .and_then(|v| v.as_u64())
-                .or_else(|| entry.get("max_tokens").and_then(|v| v.as_u64()));
+            // max_tokens 是输出上限，不能当上下文窗口；上下文只认 max_input_tokens
+            record.context_window = entry.get("max_input_tokens").and_then(|v| v.as_u64());
             record.max_output_tokens = entry
                 .get("max_output_tokens")
                 .and_then(|v| v.as_u64())
@@ -120,7 +175,9 @@ impl SourceAdapter for LitellmAdapter {
                 reasoning: flag("supports_reasoning"),
                 vision: flag("supports_vision"),
                 audio: flag("supports_audio_input"),
-                embedding: flag("supports_embedding_image_input"),
+                // `supports_embedding_image_input` 是"embedding 模型支持图像输入"，
+                // 不是"支持 embedding"；embedding 模型已被 mode 过滤掉。
+                embedding: None,
             };
 
             // LiteLLM 的价格单位是"每 token 美元"，必须换算到每百万
@@ -228,30 +285,48 @@ mod tests {
     }
 
     #[test]
-    fn deprecation_date_marks_deprecated() {
+    fn deprecation_date_marks_deprecated_only_once_reached() {
         let upstream = json!({
-            "old/model": {"mode": "chat", "deprecation_date": "2027-07-01"},
+            "old/model": {"mode": "chat", "deprecation_date": "2026-07-24"},
+            "scheduled/model": {"mode": "chat", "deprecation_date": "2027-07-01"},
             "new/model": {"mode": "chat"}
         });
-        let records = LitellmAdapter::default().parse(&upstream).unwrap();
-        let old = records
-            .iter()
-            .find(|r| r.source_key == "old/model")
-            .unwrap();
-        let new = records
-            .iter()
-            .find(|r| r.source_key == "new/model")
-            .unwrap();
-        assert!(old.deprecated);
-        assert!(!new.deprecated);
+        let adapter = LitellmAdapter {
+            retrieved_at_unix: 1_798_243_200, // 2026-12-26T00:00:00Z
+            ..LitellmAdapter::default()
+        };
+        let records = adapter.parse(&upstream).unwrap();
+        let flag = |key: &str| {
+            records
+                .iter()
+                .find(|r| r.source_key == key)
+                .unwrap()
+                .deprecated
+        };
+        assert!(flag("old/model"));
+        assert!(
+            !flag("scheduled/model"),
+            "未来日期是已排期的下线，当前仍在售"
+        );
+        assert!(!flag("new/model"));
     }
 
     #[test]
-    fn max_tokens_fallback_when_input_limit_absent() {
+    fn max_tokens_fallback_only_sets_output_limit() {
         let upstream = json!({"p/m": {"mode": "chat", "max_tokens": 4096}});
         let records = LitellmAdapter::default().parse(&upstream).unwrap();
-        assert_eq!(records[0].context_window, Some(4096));
+        // max_tokens 是输出上限，不是上下文窗口
+        assert_eq!(records[0].context_window, None);
         assert_eq!(records[0].max_output_tokens, Some(4096));
+    }
+
+    #[test]
+    fn models_dev_shaped_input_is_not_mistaken_for_litellm() {
+        let upstream = json!({
+            "deepseek": {"id": "deepseek", "name": "DeepSeek", "models": {"deepseek-chat": {"id": "deepseek-chat"}}}
+        });
+        let err = LitellmAdapter::default().parse(&upstream).unwrap_err();
+        assert!(err.reason.contains("no chat-mode models"));
     }
 
     #[test]

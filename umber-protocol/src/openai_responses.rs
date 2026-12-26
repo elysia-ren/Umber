@@ -28,11 +28,11 @@ use umber_engine::{CancelToken, ProviderStream, StreamAssembler};
 use umber_model::deployment::{Deployment, Endpoint, ProtocolKind};
 use umber_provider::{AdapterDescriptor, DiscoveredModel, ProviderAdapter};
 
-use crate::errors::{extract_code_message, map_status, refine};
+use crate::errors::{extract_code_message, map_status_with_retry, map_stream_error, refine};
 use crate::join_url;
 use crate::jsonh;
 use crate::sse::SseAssembler;
-use crate::transport::{Headers, HttpResponse, HttpTransport};
+use crate::transport::{retry_after_ms, Headers, HttpResponse, HttpTransport};
 use crate::worker::ChannelStream;
 
 pub struct OpenAiResponsesAdapter {
@@ -67,9 +67,14 @@ impl OpenAiResponsesAdapter {
         headers
     }
 
-    fn map_error(status: u16, body: &serde_json::Value) -> ModelError {
+    fn map_error(status: u16, body: &serde_json::Value, headers: &Headers) -> ModelError {
         let (code, message) = extract_code_message(body);
-        let base = map_status(status, code.clone(), message.clone());
+        let base = map_status_with_retry(
+            status,
+            code.clone(),
+            message.clone(),
+            retry_after_ms(headers),
+        );
         refine(base, code.as_deref(), &message)
     }
 }
@@ -95,7 +100,12 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
             .transport
             .get(&url, &Self::headers(credentials, credential_ref))?
         {
-            HttpResponse::Json { status, body } if (200..300).contains(&status) => {
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } if (200..300).contains(&status) => {
+                let _ = headers;
                 let mut models = Vec::new();
                 if let Some(items) = jsonh::as_array(&body, "data") {
                     for item in items {
@@ -110,8 +120,21 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
                 }
                 Ok(models)
             }
-            HttpResponse::Json { status, body } => Err(Self::map_error(status, &body)),
-            HttpResponse::Text { status, body } => Err(map_status(status, None, body)),
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } => Err(Self::map_error(status, &body, &headers)),
+            HttpResponse::Text {
+                status,
+                body,
+                headers,
+            } => Err(map_status_with_retry(
+                status,
+                None,
+                body,
+                retry_after_ms(&headers),
+            )),
             HttpResponse::Sse { .. } => Err(ModelError::InvalidRequest(ErrorDetail::new(
                 "discovery returned an event stream",
             ))),
@@ -136,20 +159,54 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
             HttpResponse::Sse { lines } => {
                 let cancel = CancelToken::new();
                 let mut sse = SseAssembler::new();
-                let mut parser = ResponsesStreamParser::new();
+                let mut parser = ResponsesStreamParser::new(request.reasoning.exclude);
+                // 流 EOF 哨兵：冲刷最后一个未以空行结尾的 SSE 事件
+                const EOF_SENTINEL: &str = "\u{0}umer-eof";
+                let mut eof_sent = false;
+                let mut lines = lines;
+                let chained = std::iter::from_fn(move || match lines.next() {
+                    Some(l) => Some(l),
+                    None => {
+                        if eof_sent {
+                            None
+                        } else {
+                            eof_sent = true;
+                            Some(Ok(EOF_SENTINEL.to_string()))
+                        }
+                    }
+                });
                 Ok(Box::new(ChannelStream::spawn(
                     cancel,
-                    lines,
+                    Box::new(chained),
                     move |line, out| {
+                        if line == EOF_SENTINEL {
+                            return match sse.finish() {
+                                Some(event) => parser.line(&event.data, out),
+                                None => false,
+                            };
+                        }
                         if let Some(event) = sse.feed_line(line) {
-                            parser.line(&event.data, out);
+                            return parser.line(&event.data, out);
                         }
                         true
                     },
                 )))
             }
-            HttpResponse::Json { status, body } => Err(Self::map_error(status, &body)),
-            HttpResponse::Text { status, body } => Err(map_status(status, None, body)),
+            HttpResponse::Json {
+                status,
+                body,
+                headers,
+            } => Err(Self::map_error(status, &body, &headers)),
+            HttpResponse::Text {
+                status,
+                body,
+                headers,
+            } => Err(map_status_with_retry(
+                status,
+                None,
+                body,
+                retry_after_ms(&headers),
+            )),
         }
     }
 }
@@ -162,6 +219,7 @@ pub fn build_request_body(
     request
         .validate()
         .map_err(|e| ModelError::InvalidRequest(ErrorDetail::new(e.to_string())))?;
+    crate::reject_unsupported_media(request)?;
 
     let mut instructions = String::new();
     let mut input: Vec<serde_json::Value> = Vec::new();
@@ -337,8 +395,10 @@ pub fn build_request_body(
             );
         }
     }
-    // Runtime 不依赖服务端会话状态（总案 §61：Conversation state 暂缓）
+    // Runtime 不依赖服务端会话状态（总案 §61：Conversation state 暂缓）。
+    // store=false 时必须显式请求加密推理内容，否则多轮工具调用无法回放（§19.1）。
     body.insert("store".into(), json!(false));
+    body.insert("include".into(), json!(["reasoning.encrypted_content"]));
     body.insert("stream".into(), json!(true));
 
     Ok(serde_json::Value::Object(body))
@@ -350,6 +410,8 @@ struct ResponsesStreamParser {
     /// output_index → (kind, block_id / call_id)
     open_items: BTreeMap<u64, ItemRef>,
     seen_content: bool,
+    /// `ReasoningConfig.exclude = true`：不返回推理内容（§21.1）。
+    exclude_reasoning: bool,
 }
 
 #[derive(Clone)]
@@ -360,11 +422,12 @@ enum ItemRef {
 }
 
 impl ResponsesStreamParser {
-    fn new() -> Self {
+    fn new(exclude_reasoning: bool) -> Self {
         Self {
             assembler: StreamAssembler::new(),
             open_items: BTreeMap::new(),
             seen_content: false,
+            exclude_reasoning,
         }
     }
 
@@ -373,12 +436,13 @@ impl ResponsesStreamParser {
         out.push(event);
     }
 
-    fn line(&mut self, data: &str, out: &mut Vec<ModelEvent>) {
+    /// 返回 false 表示已到终态（或流内错误），应停止读取。
+    fn line(&mut self, data: &str, out: &mut Vec<ModelEvent>) -> bool {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-            return;
+            return true;
         };
         let Some(kind) = jsonh::as_str(&v, "type") else {
-            return;
+            return true;
         };
         match kind {
             "response.output_item.added" => {
@@ -395,7 +459,9 @@ impl ResponsesStreamParser {
                         let block_id = BlockId::from(format!("o{index}"));
                         self.open_items
                             .insert(index, ItemRef::Reasoning(block_id.clone()));
-                        self.emit(out, ModelEvent::ReasoningStarted { block_id });
+                        if !self.exclude_reasoning {
+                            self.emit(out, ModelEvent::ReasoningStarted { block_id });
+                        }
                     }
                     "function_call" => {
                         let call_id = jsonh::at_str(&v, &["item", "call_id"])
@@ -431,14 +497,16 @@ impl ResponsesStreamParser {
             "response.reasoning_summary_text.delta" => {
                 let index = jsonh::as_u64(&v, "output_index").unwrap_or(0);
                 if let Some(delta) = jsonh::as_str(&v, "delta") {
-                    self.seen_content = true;
-                    self.emit(
-                        out,
-                        ModelEvent::ReasoningDelta {
-                            block_id: BlockId::from(format!("o{index}")),
-                            delta: delta.to_string(),
-                        },
-                    );
+                    if !self.exclude_reasoning {
+                        self.seen_content = true;
+                        self.emit(
+                            out,
+                            ModelEvent::ReasoningDelta {
+                                block_id: BlockId::from(format!("o{index}")),
+                                delta: delta.to_string(),
+                            },
+                        );
+                    }
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -462,14 +530,18 @@ impl ResponsesStreamParser {
                         self.emit(out, ModelEvent::TextEnded { block_id });
                     }
                     Some(ItemRef::Reasoning(block_id)) => {
-                        // 加密推理项进入 opaque 载荷（§19.1）
-                        if let Some(encrypted) = jsonh::at_str(&v, &["item", "encrypted_content"]) {
-                            self.assembler.attach_reasoning_payload(
-                                &block_id,
-                                json!({"encrypted_content": encrypted}),
-                            );
+                        if !self.exclude_reasoning {
+                            // 加密推理项进入 opaque 载荷（§19.1）
+                            if let Some(encrypted) =
+                                jsonh::at_str(&v, &["item", "encrypted_content"])
+                            {
+                                self.assembler.attach_reasoning_payload(
+                                    &block_id,
+                                    json!({"encrypted_content": encrypted}),
+                                );
+                            }
+                            self.emit(out, ModelEvent::ReasoningEnded { block_id });
                         }
-                        self.emit(out, ModelEvent::ReasoningEnded { block_id });
                     }
                     Some(ItemRef::FunctionCall(call_id)) => {
                         self.emit(out, ModelEvent::ToolCallFinished { call_id });
@@ -477,7 +549,7 @@ impl ResponsesStreamParser {
                     None => {}
                 }
             }
-            "response.completed" => {
+            "response.completed" | "response.incomplete" => {
                 let response_body = v
                     .get("response")
                     .cloned()
@@ -487,12 +559,16 @@ impl ResponsesStreamParser {
                     jsonh::as_array(&response_body, "output").is_some_and(|o| {
                         o.iter()
                             .any(|i| jsonh::as_str(i, "type") == Some("function_call"))
-                    });
+                    }) || self
+                        .open_items
+                        .values()
+                        .any(|item| matches!(item, ItemRef::FunctionCall(_)));
                 let stop_reason = if has_function_call {
                     StopReason::ToolUse
-                } else if status == "incomplete" {
+                } else if status == "incomplete" || kind == "response.incomplete" {
                     match jsonh::at_str(&response_body, &["incomplete_details", "reason"]) {
                         Some("max_output_tokens") => StopReason::MaxTokens,
+                        Some("content_filter") => StopReason::SafetyBlocked,
                         _ => StopReason::EndTurn,
                     }
                 } else {
@@ -513,6 +589,7 @@ impl ResponsesStreamParser {
                 out.push(ModelEvent::Completed {
                     response: Box::new(response),
                 });
+                return false;
             }
             "response.failed" | "error" => {
                 let (code, message) = if kind == "error" {
@@ -521,15 +598,13 @@ impl ResponsesStreamParser {
                     extract_code_message(jsonh::at(&v, &["response", "error"]).unwrap_or(&v))
                 };
                 out.push(ModelEvent::Failed {
-                    error: refine(
-                        map_status(500, code.clone(), message.clone()),
-                        code.as_deref(),
-                        &message,
-                    ),
+                    error: map_stream_error(code.as_deref(), message),
                 });
+                return false;
             }
             _ => {} // created / in_progress / content_part.* / reasoning_summary_part.* 等
         }
+        true
     }
 
     fn extract_usage(&self, response_body: &serde_json::Value) -> Option<Usage> {

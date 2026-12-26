@@ -266,3 +266,120 @@ fn request_body_omits_default_reasoning_effort() {
     assert!(body.get("reasoning_effort").is_none());
     assert_eq!(body["messages"][0]["content"], "hi");
 }
+
+#[test]
+fn fixture_429_retry_after_header_is_parsed() {
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.enqueue_json_with_headers(
+        429,
+        serde_json::json!({"error": {"message": "rate", "code": "rate_limit_exceeded"}}),
+        vec![("Retry-After".into(), "2".into())],
+    );
+    let adapter = OpenAiChatAdapter::new(transport);
+    let request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    let err = execute_err(&adapter, &request);
+    match err {
+        ModelError::RateLimited { retry_after_ms, .. } => assert_eq!(retry_after_ms, Some(2000)),
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}
+
+#[test]
+fn fixture_stream_error_object_maps_to_canonical_error() {
+    let sse =
+        "data: {\"error\":{\"message\":\"bad request\",\"type\":\"invalid_request_error\"}}\n\n";
+    let (adapter, _) = adapter_with_sse(sse);
+    let request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    let (events, outcome) = execute_through_engine(&adapter, &request);
+    let terminal = cassert::terminal(&events).unwrap();
+    match &terminal.event {
+        ModelEvent::Failed { error } => {
+            assert!(matches!(error, ModelError::InvalidRequest(_)));
+            assert!(!error.retryable());
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(outcome.response.is_none());
+}
+
+#[test]
+fn fixture_stream_without_done_marker_still_completes() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    let (adapter, _) = adapter_with_sse(sse);
+    let request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    let (events, outcome) = execute_through_engine(&adapter, &request);
+    cassert::check_single_terminal(&events).unwrap();
+    let response = outcome.response.expect("must complete");
+    assert_eq!(response.text_content(), "hi");
+    assert_eq!(response.stop_reason, StopReason::EndTurn);
+}
+
+#[test]
+fn fixture_last_event_without_trailing_blank_line_is_flushed() {
+    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}";
+    let (adapter, _) = adapter_with_sse(sse);
+    let request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    let (events, outcome) = execute_through_engine(&adapter, &request);
+    cassert::check_single_terminal(&events).unwrap();
+    let response = outcome.response.expect("must complete");
+    assert_eq!(response.text_content(), "hi");
+}
+
+#[test]
+fn fixture_tool_calls_without_index_do_not_collide() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call-a\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call-b\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (adapter, _) = adapter_with_sse(sse);
+    let request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    let (events, outcome) = execute_through_engine(&adapter, &request);
+    cassert::check_single_terminal(&events).unwrap();
+    let response = outcome.response.expect("must complete");
+    let calls: Vec<_> = response.tool_calls().collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].call_id.as_ref(), "call-a");
+    assert_eq!(calls[1].call_id.as_ref(), "call-b");
+}
+
+#[test]
+fn reasoning_exclude_suppresses_reasoning_events_and_blocks() {
+    let (adapter, _) = adapter_with_sse(REASONING_SSE);
+    let mut request = GenerateRequest::new(deployment().id, vec![Message::user("问题")]);
+    request.reasoning.exclude = true;
+    let (events, outcome) = execute_through_engine(&adapter, &request);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.event, ModelEvent::ReasoningDelta { .. })));
+    let response = outcome.response.expect("must complete");
+    assert!(!response
+        .content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Reasoning(_))));
+    assert_eq!(response.text_content(), "答案");
+}
+
+#[test]
+fn audio_content_is_rejected_not_silently_dropped() {
+    use umber_core::content::{AudioBlock, MediaSource};
+    use umber_core::message::Role;
+    let request = GenerateRequest::new(
+        deployment().id,
+        vec![Message::new(
+            Role::User,
+            vec![ContentBlock::Audio(AudioBlock {
+                source: MediaSource::Url {
+                    url: "https://x/a.mp3".into(),
+                },
+                cache_control: None,
+            })],
+        )],
+    );
+    let err = build_request_body(&request, "m").unwrap_err();
+    assert!(matches!(err, ModelError::Unsupported(_)));
+}

@@ -86,10 +86,13 @@ impl DiscoverySession {
                 Ok(())
             }
             DiscoveryState::Done { models } => {
-                models.push(UiModelEntry {
-                    model_id: model_id.trim().to_string(),
-                    display_name: None,
-                });
+                let id = model_id.trim();
+                if !models.iter().any(|m| m.model_id == id) {
+                    models.push(UiModelEntry {
+                        model_id: id.to_string(),
+                        display_name: None,
+                    });
+                }
                 Ok(())
             }
             DiscoveryState::Discovering => Err("discovery in progress"),

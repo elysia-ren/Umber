@@ -289,6 +289,89 @@ fn cancellation_mid_stream_interrupts_wait() {
     // 从发起到终结必须远小于 30s 的脚本延迟
 }
 
+/// 回归：重试等待不得突破 total 预算——Retry-After 可能远长于整个 Invocation 上限。
+#[test]
+fn retry_wait_is_clamped_by_total_timeout() {
+    let factory = ScriptedFactory::new(Script::builder().build()).with_open_failures(
+        1,
+        ModelError::RateLimited {
+            detail: ErrorDetail::new("429"),
+            retry_after_ms: Some(10_000),
+        },
+    );
+    let timeouts = TimeoutPolicy {
+        total: Some(Duration::from_millis(60)),
+        ..TimeoutPolicy::default()
+    };
+    let started = std::time::Instant::now();
+    let (events, _) = run(&factory, timeouts, RetryPolicy::default());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "Retry-After 10s 必须被 total 预算截断，而不是真睡 10 秒"
+    );
+    let terminal = cassert::terminal(&events).unwrap();
+    assert!(matches!(
+        &terminal.event,
+        ModelEvent::Failed { error }
+            if matches!(error, ModelError::Timeout { kind: TimeoutKind::Total, .. })
+    ));
+}
+
+/// 回归：重试后的新一次尝试重新计首 token 超时，而不是沿用上一次的 idle 阶段。
+#[test]
+fn retry_restarts_the_first_token_timeout() {
+    struct TwoAttempts(std::sync::atomic::AtomicUsize);
+    impl umber_engine::SourceFactory for TwoAttempts {
+        fn open(&self) -> Result<Box<dyn umber_engine::ProviderStream>, ModelError> {
+            let attempt = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let script = if attempt == 0 {
+                // 第一次：只发一个非内容事件（usage）后断流——允许重试
+                Script::builder()
+                    .emit(ModelEvent::UsageUpdated {
+                        usage: Usage::new(1, 1, 0, 0),
+                    })
+                    .fail(ModelError::NetworkError(ErrorDetail::new("reset")))
+                    .build()
+            } else {
+                // 第二次：首 token 前沉默 400ms
+                Script::builder()
+                    .delay(Duration::from_millis(400))
+                    .emit(text_started())
+                    .emit(completed("x", "late"))
+                    .build()
+            };
+            Ok(Box::new(script.into_stream()))
+        }
+    }
+    let factory = TwoAttempts(std::sync::atomic::AtomicUsize::new(0));
+    let timeouts = TimeoutPolicy {
+        first_token: Duration::from_millis(80),
+        idle: Duration::from_secs(5),
+        ..TimeoutPolicy::default()
+    };
+    let retry = RetryPolicy {
+        max_retries: 1,
+        base_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(1),
+    };
+    let cancel = CancelToken::new();
+    let mut events = Vec::new();
+    let outcome = run_invocation(&factory, &request(), &cancel, &timeouts, &retry, &mut |e| {
+        events.push(e)
+    });
+    let terminal = cassert::terminal(&events).unwrap();
+    assert!(
+        matches!(
+            &terminal.event,
+            ModelEvent::Failed { error }
+                if matches!(error, ModelError::Timeout { kind: TimeoutKind::FirstToken, .. })
+        ),
+        "重试后的沉默应按 FirstToken 超时判定，实际 {:?}",
+        terminal.event
+    );
+    assert!(outcome.response.is_none());
+}
+
 #[test]
 fn adapter_violation_started_is_ignored() {
     let factory = ScriptedFactory::new(

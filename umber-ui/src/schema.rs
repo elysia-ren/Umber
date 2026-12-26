@@ -85,28 +85,14 @@ impl SettingsPage {
                             id: "provider".into(),
                             label_key: "settings.provider.provider".into(),
                             kind: FieldKind::Select {
-                                options: vec![
-                                    SelectOption {
-                                        value: "openai".into(),
-                                        label_key: "provider.openai".into(),
-                                    },
-                                    SelectOption {
-                                        value: "anthropic".into(),
-                                        label_key: "provider.anthropic".into(),
-                                    },
-                                    SelectOption {
-                                        value: "google".into(),
-                                        label_key: "provider.google".into(),
-                                    },
-                                    SelectOption {
-                                        value: "deepseek".into(),
-                                        label_key: "provider.deepseek".into(),
-                                    },
-                                    SelectOption {
-                                        value: "custom".into(),
-                                        label_key: "provider.custom".into(),
-                                    },
-                                ],
+                                // 与 BUILTIN_PRESETS 保持同源，避免 schema 与预置漂移
+                                options: crate::preset::BUILTIN_PRESETS
+                                    .iter()
+                                    .map(|preset| SelectOption {
+                                        value: preset.id.to_string(),
+                                        label_key: preset.name_key.to_string(),
+                                    })
+                                    .collect(),
                             },
                             default: Some("openai".into()),
                             required: true,
@@ -133,6 +119,10 @@ impl SettingsPage {
                                     SelectOption {
                                         value: "gemini".into(),
                                         label_key: "protocol.gemini".into(),
+                                    },
+                                    SelectOption {
+                                        value: "provider_native".into(),
+                                        label_key: "protocol.provider_native".into(),
                                     },
                                 ],
                             },
@@ -163,35 +153,75 @@ impl SettingsPage {
                 },
                 SectionSpec {
                     title_key: "settings.provider.model_defaults".into(),
-                    fields: vec![FieldSpec {
-                        id: "default_reasoning_effort".into(),
-                        label_key: "settings.provider.reasoning_effort".into(),
-                        kind: FieldKind::Select {
-                            options: vec![
-                                SelectOption {
-                                    value: "minimal".into(),
-                                    label_key: "reasoning.minimal".into(),
-                                },
-                                SelectOption {
-                                    value: "low".into(),
-                                    label_key: "reasoning.low".into(),
-                                },
-                                SelectOption {
-                                    value: "medium".into(),
-                                    label_key: "reasoning.medium".into(),
-                                },
-                                SelectOption {
-                                    value: "high".into(),
-                                    label_key: "reasoning.high".into(),
-                                },
-                            ],
+                    fields: vec![
+                        FieldSpec {
+                            id: "default_reasoning_effort".into(),
+                            label_key: "settings.provider.reasoning_effort".into(),
+                            kind: FieldKind::Select {
+                                options: vec![
+                                    SelectOption {
+                                        value: "minimal".into(),
+                                        label_key: "reasoning.minimal".into(),
+                                    },
+                                    SelectOption {
+                                        value: "low".into(),
+                                        label_key: "reasoning.low".into(),
+                                    },
+                                    SelectOption {
+                                        value: "medium".into(),
+                                        label_key: "reasoning.medium".into(),
+                                    },
+                                    SelectOption {
+                                        value: "high".into(),
+                                        label_key: "reasoning.high".into(),
+                                    },
+                                ],
+                            },
+                            // Medium 是 Canonical 默认档位（§21.1）：该档位不向协议发字段
+                            default: Some("medium".into()),
+                            required: true,
+                            pattern: None,
+                            help_key: Some("settings.provider.reasoning_effort.help".into()),
                         },
-                        // Medium 是 Canonical 默认档位（§21.1）：该档位不向协议发字段
-                        default: Some("medium".into()),
-                        required: true,
-                        pattern: None,
-                        help_key: Some("settings.provider.reasoning_effort.help".into()),
-                    }],
+                        // 以下键由 SettingsState::to_draft() 产出；schema 显式声明，
+                        // 宿主按 schema 渲染/校验时不会把它们当未知字段丢弃。
+                        FieldSpec {
+                            id: "models".into(),
+                            label_key: "settings.provider.models".into(),
+                            kind: FieldKind::Text,
+                            default: None,
+                            required: false,
+                            pattern: None,
+                            help_key: None,
+                        },
+                        FieldSpec {
+                            id: "model".into(),
+                            label_key: "settings.provider.model".into(),
+                            kind: FieldKind::Text,
+                            default: None,
+                            required: false,
+                            pattern: None,
+                            help_key: None,
+                        },
+                        FieldSpec {
+                            id: "plan".into(),
+                            label_key: "settings.provider.plan".into(),
+                            kind: FieldKind::Text,
+                            default: None,
+                            required: false,
+                            pattern: None,
+                            help_key: None,
+                        },
+                        FieldSpec {
+                            id: "context_window".into(),
+                            label_key: "settings.provider.context_window".into(),
+                            kind: FieldKind::Text,
+                            default: None,
+                            required: false,
+                            pattern: None,
+                            help_key: None,
+                        },
+                    ],
                 },
                 SectionSpec {
                     title_key: "settings.provider.probe".into(),
@@ -261,6 +291,7 @@ fn simple_pattern_ok(pattern: &str, value: &str) -> bool {
         }
     }
 
+    let requires_host = prefix.ends_with("://");
     let mut rest = value;
     for (c, optional) in tokens {
         match rest.strip_prefix(c) {
@@ -269,7 +300,8 @@ fn simple_pattern_ok(pattern: &str, value: &str) -> bool {
             None => return false,
         }
     }
-    true
+    // `https://` 后面必须有主机名，不能放行空主机
+    !(requires_host && rest.trim().is_empty())
 }
 
 #[cfg(test)]

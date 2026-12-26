@@ -66,9 +66,14 @@ impl SettingsBackend for PersistingBackend {
 
     fn load_settings(&self) -> Option<SavedSettings> {
         let deployments = self.db.deployments().ok()?;
-        let newest = deployments
-            .iter()
-            .max_by_key(|d| (d.created_at_unix, d.model_id.clone()))?;
+        let newest = deployments.iter().max_by_key(|d| {
+            (
+                d.saved_at_ms,
+                d.created_at_unix,
+                d.selected_model.clone().unwrap_or_default(),
+                d.model_id.clone(),
+            )
+        })?;
         let mut group: Vec<&StoredDeployment> = deployments
             .iter()
             .filter(|d| {
@@ -84,10 +89,14 @@ impl SettingsBackend for PersistingBackend {
                 models.push(deployment.model_id.clone());
             }
         }
-        let model_id = models.last().cloned();
+        let model_id = newest
+            .selected_model
+            .clone()
+            .or_else(|| models.last().cloned());
+        let override_model = model_id.as_deref().unwrap_or(&newest.model_id);
         let context_window = self
             .db
-            .override_for(&newest.model_id, "context_window")
+            .override_for(override_model, "context_window")
             .ok()
             .flatten()
             .and_then(|o| o.value.parse::<u64>().ok());
@@ -101,6 +110,7 @@ impl SettingsBackend for PersistingBackend {
             endpoint: newest.endpoint.clone(),
             models,
             model_id,
+            plan: newest.plan.clone(),
             context_window,
             has_api_key,
         })
@@ -151,6 +161,9 @@ impl SettingsBackend for PersistingBackend {
                     endpoint: endpoint.clone(),
                     protocol: protocol.clone(),
                     model_id: model_id.clone(),
+                    plan: draft.values.get("plan").cloned(),
+                    selected_model: draft.values.get("model").cloned(),
+                    saved_at_ms: 10_000,
                     credential_ref: Some(self.credential_ref.0.clone()),
                     created_at_unix: 10,
                 })
@@ -259,7 +272,7 @@ fn save_then_reopen_restores_the_configuration() {
         app.trigger_save();
         wait_idle(&mut app);
         match app.save_state() {
-            SaveState::Saved { credential } => assert!(*credential, "填了密钥就该一并保存"),
+            SaveState::Saved { credential, .. } => assert!(*credential, "填了密钥就该一并保存"),
             other => panic!("保存应成功，实际 {other:?}"),
         }
     }

@@ -41,6 +41,8 @@ pub enum SaveState {
     Saved {
         /// 是否同时保存了密钥
         credential: bool,
+        /// 凭据存储层级告警 i18n key（落到加密文件层时必须提示用户，§32.1）
+        warning_key: Option<String>,
     },
     Failed(String),
 }
@@ -140,17 +142,24 @@ impl SettingsApp {
 
     /// 保存当前配置（供测试与宿主调用）。真正的持久化由后端完成。
     pub fn trigger_save(&mut self) {
+        if self.job.is_some() {
+            return; // 后台动作单槽位：进行中不覆盖
+        }
         let backend = self.backend.clone();
         let draft = self.state.to_draft();
         let api_key = self.state.api_key().to_string();
         self.save_state = SaveState::Saving;
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("umer-ui-save".into())
             .spawn(move || {
                 let _ = tx.send(JobResult::Save(backend.save_settings(&draft, &api_key)));
             })
-            .ok();
+            .is_err()
+        {
+            self.save_state = SaveState::Failed(self.text("settings.save_failed"));
+            return;
+        }
         self.job = Some(Job { rx });
     }
 
@@ -196,6 +205,11 @@ impl SettingsApp {
 
     pub fn ui(&mut self, ctx: &Context) {
         self.poll_job();
+        // 后台动作在跑：定时重绘。egui 只在有输入事件时重绘，
+        // 不主动请求的话"保存中/已保存"要等用户动鼠标才出现。
+        if self.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         // 补齐目录知识：Preset 推荐模型本身不带数据，需向 Core 查询。
         // 查不到就是"无目录数据"，界面如实显示而不是空白或编造（§X.16）
         self.enrich_models();
@@ -440,6 +454,10 @@ impl SettingsApp {
             if let Some(protocol) = picked {
                 self.state.set_protocol(protocol);
                 self.request_preview = None;
+                self.connection = ConnectionTestState::Idle;
+                self.discovery_error = None;
+                self.save_state = SaveState::Idle;
+                self.refresh_recommendations();
             }
             if let Some(doc) = preset.doc_url {
                 if ui
@@ -477,6 +495,10 @@ impl SettingsApp {
                 if let Some(index) = picked {
                     self.state.set_plan(index);
                     self.request_preview = None;
+                    self.connection = ConnectionTestState::Idle;
+                    self.discovery_error = None;
+                    self.save_state = SaveState::Idle;
+                    self.refresh_recommendations();
                 }
                 if self.state.plan_is_subscription() {
                     ui.label(
@@ -495,6 +517,8 @@ impl SettingsApp {
             let mut key = self.state.api_key().to_string();
             let hint = if self.state.keyless() {
                 self.text("wizard.key.optional")
+            } else if self.state.has_saved_key() {
+                self.text("settings.key.saved_placeholder")
             } else {
                 "sk-…".to_string()
             };
@@ -517,6 +541,13 @@ impl SettingsApp {
                 }
             }
         });
+        if self.state.has_saved_key() && !self.state.keyless() {
+            ui.label(
+                RichText::new(self.text("settings.key.saved_badge"))
+                    .small()
+                    .color(colors.ok),
+            );
+        }
 
         // Base URL + 实时预览
         ui.add_space(8.0);
@@ -635,6 +666,7 @@ impl SettingsApp {
                 // 手填是明确的启用意图：自动勾选并选中
                 self.state.set_model_enabled(&id, true);
                 self.state.select_model(id);
+                self.request_preview = None;
                 self.manual_model.clear();
             }
         });
@@ -702,7 +734,7 @@ impl SettingsApp {
                 if let Some(profile) = &entry.profile {
                     for (kind, status) in profile.capabilities.iter().rev().take(3) {
                         if *status == CapabilityStatus::Supported {
-                            let text = capability_short(*kind);
+                            let text = self.capability_short(*kind);
                             let galley = painter.layout_no_wrap(
                                 text.to_string(),
                                 egui::FontId::proportional(10.0),
@@ -769,6 +801,8 @@ impl SettingsApp {
         }
         if let Some(id) = pick {
             self.state.select_model(id);
+            // Gemini 的 URL 里带模型名：换模型后预览必须重算
+            self.request_preview = None;
         }
         if let Some(id) = remove {
             self.state.remove_model(&id);
@@ -825,11 +859,8 @@ impl SettingsApp {
                         CapabilityStatus::Unknown => ("model.capability.unknown", colors.weak),
                     };
                     let text = self.text(key);
-                    ui.label(
-                        RichText::new(format!("{kind:?}·{text}"))
-                            .small()
-                            .color(color),
-                    );
+                    let name = self.text(capability_key(*kind));
+                    ui.label(RichText::new(format!("{name}·{text}")).small().color(color));
                 }
             }
         });
@@ -999,13 +1030,25 @@ impl SettingsApp {
                     ui.add(egui::Spinner::new().size(13.0));
                     ui.label(RichText::new(self.text("settings.saving")).small());
                 }
-                SaveState::Saved { credential } => {
+                SaveState::Saved {
+                    credential,
+                    warning_key,
+                } => {
                     let text = if *credential {
                         self.text("settings.saved_with_key")
                     } else {
                         self.text("settings.saved")
                     };
                     ui.label(RichText::new(format!("✓ {text}")).small().color(colors.ok));
+                    // 凭据落到加密文件层必须提示用户（§32.1：不是可选的美化）
+                    if let Some(key) = warning_key {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(self.text(key)).small().color(colors.danger),
+                            )
+                            .wrap(),
+                        );
+                    }
                 }
                 SaveState::Failed(reason) => {
                     let message = format!("{} {reason}", self.text("settings.save_failed"));
@@ -1032,9 +1075,15 @@ impl SettingsApp {
                             .color(colors.ok),
                     );
                 }
-                ConnectionTestState::Failed { reason_key } => {
+                ConnectionTestState::Failed { reason_key, detail } => {
                     let text = self.text(reason_key);
                     ui.label(RichText::new(text).small().color(colors.danger));
+                    if !detail.trim().is_empty() {
+                        ui.add(
+                            egui::Label::new(RichText::new(detail).small().color(colors.weak))
+                                .wrap(),
+                        );
+                    }
                 }
             }
             // 校验问题（非阻断项静默，阻断项红色）
@@ -1049,6 +1098,10 @@ impl SettingsApp {
         if save {
             self.trigger_save();
         }
+    }
+
+    fn capability_short(&self, kind: umber_ui::CapabilityKind) -> String {
+        self.text(capability_key(kind))
     }
 
     /// 从后端查询模型知识（目录里没有则 None，界面如实显示"无数据"）。
@@ -1080,6 +1133,7 @@ impl SettingsApp {
             if let Some(first) = self.state.models().first() {
                 let first = first.model_id.clone();
                 self.state.select_model(first);
+                self.request_preview = None;
             }
         }
     }
@@ -1087,35 +1141,52 @@ impl SettingsApp {
     // ---------- 后台动作 ----------
 
     fn start_connection_test(&mut self) {
+        if self.job.is_some() {
+            return; // 后台动作单槽位：进行中不覆盖
+        }
         self.connection = ConnectionTestState::Testing;
         let backend = self.backend.clone();
         let draft = self.state.to_draft();
         let session_key = self.session_key();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("umer-ui-connection".into())
             .spawn(move || {
                 let _ = tx.send(JobResult::Connection(
                     backend.test_connection(&draft, session_key.as_deref()),
                 ));
             })
-            .ok();
+            .is_err()
+        {
+            self.connection = ConnectionTestState::Failed {
+                reason_key: "connection.failed".into(),
+                detail: String::new(),
+            };
+            return;
+        }
         self.job = Some(Job { rx });
     }
 
     fn start_discovery(&mut self) {
+        if self.job.is_some() {
+            return; // 后台动作单槽位：进行中不覆盖
+        }
         let backend = self.backend.clone();
         let draft = self.state.to_draft();
         let session_key = self.session_key();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("umer-ui-discovery".into())
             .spawn(move || {
                 let _ = tx.send(JobResult::Discovery(
                     backend.discover(&draft, session_key.as_deref()),
                 ));
             })
-            .ok();
+            .is_err()
+        {
+            self.discovery_error = Some(self.text("connection.failed"));
+            return;
+        }
         self.job = Some(Job { rx });
     }
 
@@ -1129,6 +1200,7 @@ impl SettingsApp {
                     },
                     Err(e) => ConnectionTestState::Failed {
                         reason_key: e.reason_key,
+                        detail: e.detail,
                     },
                 };
                 self.job = None;
@@ -1151,11 +1223,12 @@ impl SettingsApp {
                     }
                     Err(e) => {
                         // **绝不静默吞掉**：刷新失败必须让用户看到原因。
-                        // （这里曾经是 `Err(_) => {}`，表现就是"点了没反应"）
+                        // 主文案用本地化 reason_key，脱敏后的 detail 作补充诊断。
+                        let primary = self.text(&e.reason_key);
                         self.discovery_error = Some(if e.detail.trim().is_empty() {
-                            self.text(&e.reason_key)
+                            primary
                         } else {
-                            e.detail
+                            format!("{primary} — {}", e.detail)
                         });
                     }
                 }
@@ -1170,18 +1243,32 @@ impl SettingsApp {
                         }
                         SaveState::Saved {
                             credential: report.saved_credential,
+                            warning_key: report.credential_warning_key,
                         }
                     }
-                    Err(e) => SaveState::Failed(if e.detail.trim().is_empty() {
-                        self.text(&e.reason_key)
-                    } else {
-                        e.detail
-                    }),
+                    Err(e) => {
+                        let primary = self.text(&e.reason_key);
+                        SaveState::Failed(if e.detail.trim().is_empty() {
+                            primary
+                        } else {
+                            format!("{primary} — {}", e.detail)
+                        })
+                    }
                 };
                 self.job = None;
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
+                // 线程在发送结果前退出（panic / spawn 失败）：不能把状态卡在 Saving/Testing
+                if self.save_state == SaveState::Saving {
+                    self.save_state = SaveState::Failed(self.text("settings.save_failed"));
+                }
+                if self.connection == ConnectionTestState::Testing {
+                    self.connection = ConnectionTestState::Failed {
+                        reason_key: "connection.failed".into(),
+                        detail: String::new(),
+                    };
+                }
                 self.job = None;
             }
         }
@@ -1202,21 +1289,21 @@ impl eframe::App for SettingsApp {
     }
 }
 
-/// 能力的中文短名（徽标用，避免长词把行撑开）。
-fn capability_short(kind: umber_ui::CapabilityKind) -> &'static str {
+/// 能力短名（徽标用，避免长词把行撑开）——走 i18n，英文界面不再显示中文。
+fn capability_key(kind: umber_ui::CapabilityKind) -> &'static str {
     use umber_ui::CapabilityKind::*;
     match kind {
-        Text => "文",
-        Vision => "视",
-        Audio => "听",
-        Video => "影",
-        Reasoning => "思",
-        ToolCall => "工",
-        ParallelToolCall => "并",
-        StructuredOutput => "结",
-        JsonMode => "J",
-        Streaming => "流",
-        Embeddings => "向",
+        Text => "capability.text",
+        Vision => "capability.vision",
+        Audio => "capability.audio",
+        Video => "capability.video",
+        Reasoning => "capability.reasoning",
+        ToolCall => "capability.tool_call",
+        ParallelToolCall => "capability.parallel_tool_call",
+        StructuredOutput => "capability.structured_output",
+        JsonMode => "capability.json_mode",
+        Streaming => "capability.streaming",
+        Embeddings => "capability.embeddings",
     }
 }
 
@@ -1225,16 +1312,16 @@ fn capability_short(kind: umber_ui::CapabilityKind) -> &'static str {
 fn short_tokens(value: u64) -> String {
     const K: u64 = 1024;
     const M: u64 = 1024 * 1024;
-    if value >= 1_000_000 && value % 1_000_000 == 0 {
+    if value >= 1_000_000 && value.is_multiple_of(1_000_000) {
         return format!("{}M", value / 1_000_000);
     }
-    if value >= M && value % M == 0 {
+    if value >= M && value.is_multiple_of(M) {
         return format!("{}M", value / M);
     }
-    if value >= 8_000 && value % 1_000 == 0 {
+    if value >= 8_000 && value.is_multiple_of(1_000) {
         return format!("{}K", value / 1_000);
     }
-    if value >= 8 * K && value % K == 0 {
+    if value >= 8 * K && value.is_multiple_of(K) {
         return format!("{}K", value / K);
     }
     value.to_string()
@@ -1245,7 +1332,7 @@ fn thousands(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::new();
     for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

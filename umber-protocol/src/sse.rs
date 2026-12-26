@@ -26,15 +26,7 @@ impl SseAssembler {
     pub fn feed_line(&mut self, line: &str) -> Option<SseEvent> {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
-            if self.data_lines.is_empty() && self.event_name.is_none() {
-                return None; // 连续空行
-            }
-            let event = SseEvent {
-                name: self.event_name.take(),
-                data: self.data_lines.join("\n"),
-            };
-            self.data_lines.clear();
-            return Some(event);
+            return self.finish();
         }
         if let Some(rest) = line.strip_prefix(':') {
             let _ = rest; // 注释 / 心跳
@@ -52,11 +44,26 @@ impl SseAssembler {
         // retry: 等其他字段忽略
         None
     }
+
+    /// 冲刷待派发事件（流结束时调用：服务端可能省略末尾空行）。
+    pub fn finish(&mut self) -> Option<SseEvent> {
+        if self.data_lines.is_empty() && self.event_name.is_none() {
+            return None;
+        }
+        let event = SseEvent {
+            name: self.event_name.take(),
+            data: self.data_lines.join("\n"),
+        };
+        self.data_lines.clear();
+        Some(event)
+    }
 }
 
 /// `data: [DONE]` 判定（OpenAI 系流结束标记）。
+///
+/// 不要求事件名为空：部分网关会写成 `event: done` + `data: [DONE]`。
 pub fn is_done_marker(event: &SseEvent) -> bool {
-    event.name.is_none() && event.data.trim() == "[DONE]"
+    event.data.trim() == "[DONE]"
 }
 
 #[cfg(test)]
@@ -100,5 +107,32 @@ mod tests {
         assert!(sse.feed_line("data: {\"x\":1}\r").is_none());
         let e = sse.feed_line("").unwrap();
         assert_eq!(e.data, "{\"x\":1}");
+    }
+
+    #[test]
+    fn finish_flushes_an_event_without_trailing_blank_line() {
+        let mut sse = SseAssembler::new();
+        assert!(sse.feed_line("data: {\"last\":true}").is_none());
+        let e = sse.finish().expect("pending event must be flushed");
+        assert_eq!(e.data, "{\"last\":true}");
+        assert!(sse.finish().is_none());
+    }
+
+    #[test]
+    fn multiline_data_is_joined_with_newlines() {
+        let mut sse = SseAssembler::new();
+        assert!(sse.feed_line("data: line1").is_none());
+        assert!(sse.feed_line("data: line2").is_none());
+        let e = sse.feed_line("").unwrap();
+        assert_eq!(e.data, "line1\nline2");
+    }
+
+    #[test]
+    fn done_marker_ignores_event_name() {
+        let e = SseEvent {
+            name: Some("done".into()),
+            data: "[DONE]".into(),
+        };
+        assert!(is_done_marker(&e));
     }
 }

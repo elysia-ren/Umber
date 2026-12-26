@@ -400,8 +400,10 @@ pub unsafe extern "C" fn runtime_set_deployment(
         if rt.is_null() || config_json.is_null() {
             return UMER_ERR_NULL_ARGUMENT;
         }
-        let bytes = unsafe { CStr::from_ptr(config_json) }.to_bytes();
-        if bytes.len() != len {
+        // 按显式长度取切片：契约只保证 `len` 字节可读，不保证 NUL 结尾。
+        // 用 CStr 会越过 len 读内存；切片里出现 NUL 说明 len 与 C 字符串长度不一致。
+        let bytes = unsafe { std::slice::from_raw_parts(config_json as *const u8, len) };
+        if bytes.contains(&0) {
             return UMER_ERR_OPEN_FAILED;
         }
         let config: DeploymentConfig = match serde_json::from_slice(bytes) {
@@ -603,9 +605,11 @@ pub unsafe extern "C" fn runtime_stream_open(
         unsafe {
             *out = std::ptr::null_mut();
         }
-        let bytes = unsafe { CStr::from_ptr(request_json) }.to_bytes();
-        if bytes.len() != len {
-            return UMER_ERR_OPEN_FAILED; // len 必须与 C string 内容一致
+        // 按显式长度取切片（契约不要求 NUL 结尾）；切片里出现 NUL 说明
+        // len 与 C 字符串长度不一致。
+        let bytes = unsafe { std::slice::from_raw_parts(request_json as *const u8, len) };
+        if bytes.contains(&0) {
+            return UMER_ERR_OPEN_FAILED;
         }
         let request: GenerateRequest = match serde_json::from_slice(bytes) {
             Ok(r) => r,
@@ -1048,6 +1052,57 @@ mod tests {
         let json = cstring(&request_json());
         let mut stream: *mut UmerStream = std::ptr::null_mut();
         let status = unsafe { runtime_stream_open(rt, json.as_ptr(), 3, &mut stream) };
+        assert_eq!(status, UMER_ERR_OPEN_FAILED);
+        unsafe { runtime_shutdown(rt) };
+    }
+
+    /// 契约只保证 `len` 字节可读：不带 NUL 结尾的缓冲区也必须能解析，
+    /// 且不得越过 `len` 读内存（用 CStr 会读到缓冲区之外）。
+    #[test]
+    fn length_bounded_buffers_do_not_require_nul_termination() {
+        let rt = unsafe { runtime_init() };
+        let json = request_json();
+        let bytes = json.as_bytes().to_vec(); // 没有结尾 NUL
+        let mut stream: *mut UmerStream = std::ptr::null_mut();
+        let status = unsafe {
+            runtime_stream_open(
+                rt,
+                bytes.as_ptr() as *const c_char,
+                bytes.len(),
+                &mut stream,
+            )
+        };
+        // 未配置部署 + 未开 demo → NOT_CONFIGURED（说明 JSON 已被正确解析）
+        assert_eq!(status, UMER_ERR_NOT_CONFIGURED);
+
+        let config = serde_json::json!({
+            "id": "dep-1",
+            "protocol": "openai_chat",
+            "endpoint_url": "https://example.invalid/v1",
+            "model_id": "m"
+        })
+        .to_string();
+        let config_bytes = config.as_bytes().to_vec();
+        let status = unsafe {
+            runtime_set_deployment(
+                rt,
+                config_bytes.as_ptr() as *const c_char,
+                config_bytes.len(),
+            )
+        };
+        assert_eq!(status, UMER_OK);
+        unsafe { runtime_shutdown(rt) };
+    }
+
+    /// `len` 把结尾 NUL 也算进去 → 与 C 字符串长度不一致，拒绝。
+    #[test]
+    fn len_including_the_terminator_is_rejected() {
+        let rt = unsafe { runtime_init() };
+        let json = cstring(&request_json());
+        let mut stream: *mut UmerStream = std::ptr::null_mut();
+        let status = unsafe {
+            runtime_stream_open(rt, json.as_ptr(), json.as_bytes().len() + 1, &mut stream)
+        };
         assert_eq!(status, UMER_ERR_OPEN_FAILED);
         unsafe { runtime_shutdown(rt) };
     }

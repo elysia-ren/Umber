@@ -289,6 +289,9 @@ impl SettingsState {
         self.context_override_input.clear();
         self.probed_context = None;
         self.discovered_count = 0;
+        // 密钥按厂商隔离：上家的密钥绝不能留在输入框里被发给新厂商
+        self.api_key.clear();
+        self.has_saved_key = false;
         // 注意：这里**不注入任何模型名**。推荐模型由宿主按厂商查随包目录后
         // 经 `apply_recommendations` 写入，实时清单由 `apply_discovery` 写入。
         // 早期版本在这里写死了模型名（如 moonshot-v1-8k），用户看到的是过时型号。
@@ -308,6 +311,13 @@ impl SettingsState {
         if crate::preset::preset_by_id(&saved.provider).is_some() {
             // 只切 provider（会带出默认协议与地址），随后按保存值覆盖
             self.select_provider(&saved.provider);
+        }
+        // 计费方式先于协议/端点恢复：set_plan 会清空模型并重置端点，
+        // 后面的保存值再覆盖回来。旧配置没有 plan → 留在按量。
+        if let Some(plan_id) = &saved.plan {
+            if let Some(index) = self.preset().plan_index_of(plan_id) {
+                self.set_plan(index);
+            }
         }
         if let Some(protocol) = protocol_from_slug(&saved.protocol) {
             self.set_protocol(protocol);
@@ -427,6 +437,12 @@ impl SettingsState {
         self.selected_model = None;
         self.enabled_models.clear();
         self.discovered_count = 0;
+        // 订阅套餐与按量 Key 不通用：切计费方式后必须重新确认密钥
+        self.api_key.clear();
+        self.has_saved_key = false;
+        // 上下文覆盖属于上一个计费方式下的模型
+        self.context_override_input.clear();
+        self.probed_context = None;
     }
 
     pub fn endpoint(&self) -> &str {
@@ -703,6 +719,9 @@ impl SettingsState {
         draft
             .values
             .insert("endpoint".into(), self.endpoint.clone());
+        draft
+            .values
+            .insert("plan".into(), self.preset().plan_id(self.plan).into());
         if !self.enabled_models.is_empty() {
             draft
                 .values
@@ -897,12 +916,13 @@ mod tests {
     #[test]
     fn switching_to_a_plan_without_the_current_protocol_falls_back() {
         let mut state = SettingsState::new();
-        state.select_provider("moonshot");
-        assert_eq!(state.protocol(), ProtocolKind::OpenAiChat);
-        // Kimi Code 会员只提供 Anthropic 面
-        state.set_plan(1);
+        state.select_provider("telecom");
+        state.set_protocol(ProtocolKind::AnthropicMessages);
         assert_eq!(state.protocol(), ProtocolKind::AnthropicMessages);
-        assert_eq!(state.endpoint(), "https://api.kimi.com/coding");
+        // 星辰编程 Token Plan 只提供 OpenAI 面
+        state.set_plan(1);
+        assert_eq!(state.protocol(), ProtocolKind::OpenAiChat);
+        assert_eq!(state.endpoint(), "https://ai.ctaigw.cn/coding/v1");
     }
 
     /// 换厂商必须回到按量：订阅套餐**不能被自动选中**（否则用户会在不知情下用到
@@ -1254,6 +1274,7 @@ mod tests {
             endpoint: "https://my-gateway.example/v1".into(),
             models: vec!["glm-4.6".into(), "glm-5.3".into()],
             model_id: Some("glm-4.6".into()),
+            plan: None,
             context_window: Some(200_000),
             has_api_key: true,
         });
@@ -1278,6 +1299,7 @@ mod tests {
             endpoint: "https://api.deepseek.com".into(),
             models: Vec::new(),
             model_id: Some("deepseek-chat".into()),
+            plan: None,
             context_window: None,
             has_api_key: false,
         });
@@ -1297,11 +1319,42 @@ mod tests {
             endpoint: String::new(),
             models: Vec::new(),
             model_id: None,
+            plan: None,
             context_window: None,
             has_api_key: false,
         });
         assert_eq!(state.selected_provider_id(), before, "未知 provider 应忽略");
         assert!(state.selected_model().is_none());
+    }
+
+    /// 回归：计费方式（订阅套餐）必须随配置一起恢复，而不是重启后回到按量。
+    #[test]
+    fn restore_brings_back_the_saved_billing_plan() {
+        let mut state = SettingsState::new();
+        state.select_provider("zhipu");
+        state.set_plan(1);
+        assert!(state.plan_is_subscription());
+        let plan_id = state.preset().plan_id(state.plan_index()).to_string();
+        let draft = state.to_draft();
+        assert_eq!(
+            draft.values.get("plan").map(String::as_str),
+            Some(plan_id.as_str())
+        );
+
+        let mut restored = SettingsState::new();
+        restored.restore(&crate::backend::SavedSettings {
+            provider: "zhipu".into(),
+            protocol: "openai_chat".into(),
+            endpoint: state.endpoint().to_string(),
+            models: vec!["glm-5.4".into()],
+            model_id: Some("glm-5.4".into()),
+            plan: Some(plan_id),
+            context_window: None,
+            has_api_key: false,
+        });
+        assert_eq!(restored.plan_index(), 1, "计费方式应恢复到订阅套餐");
+        assert!(restored.plan_is_subscription());
+        assert_eq!(restored.enabled_models(), ["glm-5.4"]);
     }
 
     #[test]
@@ -1336,5 +1389,32 @@ mod tests {
             "anthropic_messages"
         );
         assert_eq!(protocol_slug(ProtocolKind::Gemini), "gemini");
+    }
+
+    /// 回归：换厂商必须清掉上家的密钥与"已保存"状态，否则 A 的密钥会发给 B。
+    #[test]
+    fn switching_provider_clears_the_previous_key() {
+        let mut state = SettingsState::new();
+        state.select_provider("deepseek");
+        state.set_api_key("sk-deepseek-secret");
+        state.set_has_saved_key(true);
+        state.select_provider("openai");
+        assert_eq!(state.api_key(), "");
+        assert!(!state.has_saved_key());
+        assert!(state.needs_key_input());
+    }
+
+    /// 回归：切计费方式（按量 ↔ 订阅）同样清掉密钥与上下文覆盖。
+    #[test]
+    fn switching_plan_clears_key_and_context_override() {
+        let mut state = SettingsState::new();
+        state.select_provider("zhipu");
+        state.set_api_key("sk-payg");
+        state.set_has_saved_key(true);
+        state.set_context_override_input("128000");
+        state.set_plan(1);
+        assert_eq!(state.api_key(), "");
+        assert!(!state.has_saved_key());
+        assert_eq!(state.context_override_input(), "");
     }
 }

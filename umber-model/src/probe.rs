@@ -36,6 +36,12 @@ pub struct ProbeResult {
     pub tested_at_unix: u64,
     /// 产生结果的 Runtime 主版本（失效触发条件之一）。
     pub runtime_major: u32,
+    /// 探测时的端点签名（URL/配置指纹）；变化即失效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_signature: Option<String>,
+    /// 探测时的模型签名（provider 侧 model_id 等）；变化即失效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,8 +151,8 @@ impl ProbeResultStore {
             None => true,
             Some(existing) => {
                 existing.runtime_major != current_runtime_major
-                    || existing.endpoint_id != current_endpoint_signature
-                    || existing.model_id != current_model_signature
+                    || existing.endpoint_signature.as_deref() != Some(current_endpoint_signature)
+                    || existing.model_signature.as_deref() != Some(current_model_signature)
             }
         }
     }
@@ -203,6 +209,8 @@ mod tests {
             status: CapabilityStatus::Supported,
             tested_at_unix: 100,
             runtime_major: 0,
+            endpoint_signature: Some("ep-1".into()),
+            model_signature: Some("m".into()),
         };
         store.record(result);
 

@@ -209,9 +209,22 @@ fn cache_control_marks_system_blocks() {
     if let ContentBlock::Text(t) = &mut system.content[0] {
         t.cache_control = Some(CacheControl::Ephemeral);
     }
-    let request = GenerateRequest::new(deployment().id, vec![system, Message::user("hi")]);
+    let mut request = GenerateRequest::new(deployment().id, vec![system, Message::user("hi")]);
+    request.caching.mode = umber_core::request::CacheMode::Manual;
     let body = build_request_body(&request, deployment().model_id.as_str()).unwrap();
     assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+}
+
+#[test]
+fn auto_cache_mode_omits_explicit_cache_control() {
+    let mut system = Message::system("long instructions");
+    if let ContentBlock::Text(t) = &mut system.content[0] {
+        t.cache_control = Some(CacheControl::Ephemeral);
+    }
+    // 默认 Auto：交给 Provider 自动缓存，不发多余字段（§20）
+    let request = GenerateRequest::new(deployment().id, vec![system, Message::user("hi")]);
+    let body = build_request_body(&request, deployment().model_id.as_str()).unwrap();
+    assert!(body["system"][0].get("cache_control").is_none());
 }
 
 #[test]
@@ -271,6 +284,23 @@ fn request_body_carries_anthropic_essentials() {
     assert!(body.get("thinking").is_none());
 }
 
+/// 回归：ToolChoice::None 必须真正禁止调工具——Anthropic 没有 `none`，
+/// 只能不发 tools（只发 tools 时模型仍可自由调用）。
+#[test]
+fn tool_choice_none_omits_tools_entirely() {
+    let mut request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    request.tools = vec![Tool {
+        name: "f".into(),
+        description: "d".into(),
+        input_schema: serde_json::json!({"type": "object"}),
+    }];
+    request.tool_choice = ToolChoice::None;
+
+    let body = build_request_body(&request, deployment().model_id.as_str()).unwrap();
+    assert!(body.get("tools").is_none(), "None 时不得发送 tools");
+    assert!(body.get("tool_choice").is_none());
+}
+
 #[test]
 fn fixture_discovery_lists_models() {
     let transport = Arc::new(ScriptedTransport::new());
@@ -284,4 +314,113 @@ fn fixture_discovery_lists_models() {
         .unwrap();
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].display_name.as_deref(), Some("Claude Opus 4.1"));
+}
+
+#[test]
+fn fixture_stream_error_event_maps_by_type() {
+    let sse = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad\"}}\n\n",
+    );
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.enqueue_sse(200, sse);
+    let adapter = AnthropicAdapter::new(transport);
+    let request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    let (events, outcome) = execute_through_engine(&adapter, &request);
+    let terminal = cassert::terminal(&events).unwrap();
+    match &terminal.event {
+        ModelEvent::Failed { error } => {
+            assert!(matches!(error, ModelError::InvalidRequest(_)));
+            assert!(!error.retryable());
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(outcome.response.is_none());
+}
+
+#[test]
+fn thinking_raises_max_tokens_and_omits_sampling_params() {
+    let mut request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    request.reasoning = ReasoningConfig {
+        effort: ReasoningEffort::High,
+        exclude: false,
+    };
+    request.generation.temperature = Some(0.2);
+    request.generation.top_p = Some(0.9);
+    let body = build_request_body(&request, deployment().model_id.as_str()).unwrap();
+    let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
+    let max_tokens = body["max_tokens"].as_u64().unwrap();
+    assert!(max_tokens > budget, "max_tokens 必须大于 thinking budget");
+    assert!(
+        body.get("temperature").is_none(),
+        "thinking 与 temperature 不兼容"
+    );
+    assert!(body.get("top_p").is_none(), "thinking 与 top_p 不兼容");
+}
+
+#[test]
+fn explicit_max_tokens_not_above_budget_is_rejected() {
+    let mut request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    request.reasoning = ReasoningConfig {
+        effort: ReasoningEffort::High,
+        exclude: false,
+    };
+    request.generation.max_output_tokens = Some(4096);
+    let err = build_request_body(&request, deployment().model_id.as_str()).unwrap_err();
+    assert!(matches!(err, ModelError::InvalidRequest(_)));
+}
+
+#[test]
+fn cache_control_marks_user_text_blocks_too() {
+    let mut user = Message::user("hi");
+    if let ContentBlock::Text(t) = &mut user.content[0] {
+        t.cache_control = Some(CacheControl::Ephemeral);
+    }
+    let mut request = GenerateRequest::new(deployment().id, vec![user]);
+    request.caching.mode = umber_core::request::CacheMode::Manual;
+    let body = build_request_body(&request, deployment().model_id.as_str()).unwrap();
+    assert_eq!(
+        body["messages"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+}
+
+#[test]
+fn reasoning_exclude_suppresses_thinking_but_keeps_tool_calls() {
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.enqueue_sse(200, THINKING_TOOL_SSE);
+    let adapter = AnthropicAdapter::new(transport);
+    let mut request = GenerateRequest::new(deployment().id, vec![Message::user("杭州天气")]);
+    request.reasoning.exclude = true;
+    let (events, outcome) = execute_through_engine(&adapter, &request);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.event, ModelEvent::ReasoningDelta { .. })));
+    let response = outcome.response.expect("must complete");
+    assert!(!response
+        .content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Reasoning(_))));
+    assert_eq!(response.stop_reason, StopReason::ToolUse);
+    assert_eq!(response.tool_calls().count(), 1);
+}
+
+#[test]
+fn fixture_429_retry_after_header_is_parsed() {
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.enqueue_json_with_headers(
+        429,
+        serde_json::json!({"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}}),
+        vec![("Retry-After".into(), "3".into())],
+    );
+    let adapter = AnthropicAdapter::new(transport);
+    let request = GenerateRequest::new(deployment().id, vec![Message::user("hi")]);
+    let err = match adapter.execute(&request, &endpoint(), &deployment(), &credentials(), &key()) {
+        Err(e) => e,
+        Ok(_) => panic!("expected error"),
+    };
+    match err {
+        ModelError::RateLimited { retry_after_ms, .. } => assert_eq!(retry_after_ms, Some(3000)),
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
 }

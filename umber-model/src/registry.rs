@@ -99,6 +99,18 @@ impl ModelRegistry {
         &self.deployments
     }
 
+    /// 直接登记一条已裁决的 profile（本地库恢复用）。
+    ///
+    /// 身份级知识以 `catalog/<canonical_id>` 为键，与 `from_catalog` 一致。
+    pub fn insert_profile(&mut self, profile: ModelProfile) {
+        let key = profile
+            .deployment
+            .as_ref()
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| format!("catalog/{}", profile.identity.canonical_id));
+        self.infos.insert(key, profile);
+    }
+
     pub fn info(&self, id: &DeploymentId) -> Option<&ModelProfile> {
         self.infos.get(id.as_ref())
     }

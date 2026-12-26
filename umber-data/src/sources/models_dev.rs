@@ -102,7 +102,13 @@ impl SourceAdapter for ModelsDevAdapter {
                     .get("family")
                     .and_then(|f| f.as_str())
                     .map(str::to_string);
-                record.organization = Some(provider_id.clone());
+                // organization 是模型归属组织（如 openai），不是网关/provider 名；
+                // models.dev 的 canonical_model_id 形如 "openai/gpt-5"，取前缀。
+                record.organization = model
+                    .get("canonical_model_id")
+                    .and_then(|c| c.as_str())
+                    .and_then(|c| c.split_once('/'))
+                    .map(|(org, _)| org.to_string());
                 record.description = model
                     .get("description")
                     .and_then(|d| d.as_str())
@@ -113,6 +119,11 @@ impl SourceAdapter for ModelsDevAdapter {
                     .get("release_date")
                     .and_then(|d| d.as_str())
                     .map(str::to_string);
+                // 官方 provider 用 `status: "deprecated"` 标已下线型号；
+                // 中转通常不写 status（= 无信号，不是"在售"）。
+                record.deprecated = model.get("status").and_then(|s| s.as_str())
+                    == Some("deprecated")
+                    || model.get("deprecated").and_then(|d| d.as_bool()) == Some(true);
 
                 record.context_window = model
                     .get("limit")
@@ -140,16 +151,35 @@ impl SourceAdapter for ModelsDevAdapter {
                     ..Default::default()
                 };
 
-                // 上游只给机制不给档位词：原样保留机制名，**不据此推断档位**（§X.16）
+                // reasoning_options 有两种形态：
+                // - `{"type":"effort","values":["low","high","max"]}` → 真实档位词
+                // - `{"type":"toggle"}` / `{"type":"budget_tokens"}` → 只有机制名
+                // 档位词原样收集；机制名也保留（下游 from_source_label 不认识的
+                // 会被丢弃，不会据此猜档位，§X.16）。
                 record.reasoning_effort_labels = model
                     .get("reasoning_options")
                     .and_then(|o| o.as_array())
                     .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|i| i.get("type").and_then(|t| t.as_str()))
-                            .map(str::to_string)
-                            .collect()
+                        let mut labels = Vec::new();
+                        for item in items {
+                            match item.get("type").and_then(|t| t.as_str()) {
+                                Some("effort") => {
+                                    if let Some(values) =
+                                        item.get("values").and_then(|v| v.as_array())
+                                    {
+                                        labels.extend(
+                                            values
+                                                .iter()
+                                                .filter_map(|v| v.as_str())
+                                                .map(str::to_string),
+                                        );
+                                    }
+                                }
+                                Some(other) => labels.push(other.to_string()),
+                                None => {}
+                            }
+                        }
+                        labels
                     })
                     .unwrap_or_default();
 
@@ -254,6 +284,28 @@ mod tests {
     }
 
     #[test]
+    fn deprecated_status_marks_the_record() {
+        let upstream = json!({
+            "p": {"models": {
+                "p/retired": {"name": "Retired", "status": "deprecated"},
+                "p/current": {"name": "Current"},
+                "p/legacy-flag": {"name": "Legacy", "deprecated": true}
+            }}
+        });
+        let records = ModelsDevAdapter::default().parse(&upstream).unwrap();
+        let flag = |key: &str| {
+            records
+                .iter()
+                .find(|r| r.source_key == key)
+                .unwrap()
+                .deprecated
+        };
+        assert!(flag("p/retired"));
+        assert!(flag("p/legacy-flag"));
+        assert!(!flag("p/current"), "没有 status 不等于已弃用");
+    }
+
+    #[test]
     fn provider_without_models_is_skipped_not_fatal() {
         let upstream = json!({
             "a": {"models": {"a/m1": {"name": "M1"}}},
@@ -261,6 +313,26 @@ mod tests {
         });
         let records = ModelsDevAdapter::default().parse(&upstream).unwrap();
         assert_eq!(records.len(), 1);
+    }
+
+    #[test]
+    fn effort_option_values_are_collected_as_effort_labels() {
+        let upstream = json!({
+            "p": {"models": {
+                "p/m": {
+                    "reasoning": true,
+                    "reasoning_options": [
+                        {"type": "effort", "values": ["low", "high", "max"]},
+                        {"type": "toggle"}
+                    ]
+                }
+            }}
+        });
+        let records = ModelsDevAdapter::default().parse(&upstream).unwrap();
+        assert_eq!(
+            records[0].reasoning_effort_labels,
+            vec!["low", "high", "max", "toggle"]
+        );
     }
 
     #[test]

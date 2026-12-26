@@ -32,6 +32,17 @@ pub struct CatalogDeployment {
     pub provider: String,
     /// 该 provider 侧暴露的模型标识（裸模型名，与 identity 对应）。
     pub model_id: String,
+    /// 该 provider 是否已下线这个模型（来自该 provider 自己的记录）。
+    ///
+    /// 弃用是**部署级**事实：同一身份下，官方已下线而某个中转仍挂着，
+    /// 不能把整个身份标成弃用，也不能把中转的旧部署当成在售型号推荐。
+    #[serde(default)]
+    pub deprecated: bool,
+    /// 该 provider 自己声明的发布日期（ISO-8601）；没有就是 `None`。
+    ///
+    /// 推荐列表按它判断"这家厂商当前在卖什么"——不用别家中转的日期。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
 }
 
 /// Canonical Model Catalog。
@@ -136,14 +147,20 @@ mod tests {
             CatalogDeployment {
                 provider: "deepseek".into(),
                 model_id: "deepseek-chat".into(),
+                deprecated: false,
+                release_date: None,
             },
             CatalogDeployment {
                 provider: "DeepSeek".into(), // 大小写不敏感匹配
                 model_id: "deepseek-reasoner".into(),
+                deprecated: false,
+                release_date: None,
             },
             CatalogDeployment {
                 provider: "openrouter".into(),
                 model_id: "deepseek-chat".into(), // 同一模型，另一家也提供
+                deprecated: false,
+                release_date: None,
             },
         ];
         let deepseek = catalog.models_of_provider("deepseek");
